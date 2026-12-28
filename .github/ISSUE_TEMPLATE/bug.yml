@@ -26,4 +26,6 @@ body:
     id: log
     attributes:
       label: Log of Music Assistant around that time
+      description: >-
+        This is public. Take out names, addresses, keys and anything else you would not share.
       render: text
