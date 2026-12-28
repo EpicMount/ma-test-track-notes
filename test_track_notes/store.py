@@ -42,7 +42,8 @@ class Guide:
     url: str | None
     created: str
     tracks: list[NotedTrack]
-    # the playlist in the library, None when none of the songs was found
+    # the id Music Assistant keeps the playlist under, None when none of the songs was found; not
+    # its number in the library, which names another playlist once the library was rebuilt
     playlist_id: str | None = None
     warnings: list[str] = field(default_factory=list)
 

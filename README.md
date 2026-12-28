@@ -20,14 +20,31 @@ This project is not affiliated with Headphonesty.
 - Music Assistant 2.11 or later. Tested with 2.11.3 and the 2.12 nightly of 27 December 2026.
 - An AI engine in Music Assistant, either:
   - **Claude through Home Assistant**: add the Anthropic integration to Home Assistant with an AI
-    Task, and connect the Home Assistant plugin in Music Assistant; or
+    Task. The Music Assistant app for Home Assistant finds it by itself; a server that runs
+    elsewhere needs its Home Assistant plugin connected first; or
   - the **OpenAI Compatible** plugin of Music Assistant, for OpenAI, OpenRouter, Ollama and others.
 
 An article of 50 songs takes around 6 to 10 AI requests. Your AI provider may charge for them.
 
 ## Install
 
-### Music Assistant in Docker, such as on Unraid
+### From the community catalog
+
+This is the way for the Music Assistant app (add-on) in Home Assistant, which can not be given
+extra folders. It works for every other kind of server too. It needs the plugin to be listed in
+the [community catalog](https://github.com/music-assistant/community-catalog), which it is not yet.
+
+1. In Music Assistant, open the **Marketplace** as an administrator and enable the community
+   catalog.
+2. Find **Test Track Notes** and install it. A server reads the catalog once a day, so a new
+   plugin can take a day to show up.
+3. Add it like any other plugin, under Settings > Plugins.
+4. Check that Settings > AI has a default text engine. The settings of the plugin can pick
+   another one.
+
+### By hand, in Docker
+
+For a server you run in Docker yourself, such as on Unraid, without the catalog.
 
 1. Copy the folder `test_track_notes` of this repository to your server, for example to
    `/mnt/user/appdata/ma-plugins/test_track_notes`.
@@ -38,22 +55,20 @@ An article of 50 songs takes around 6 to 10 AI requests. Your AI provider may ch
    | Host path | `/mnt/user/appdata/ma-plugins/test_track_notes` |
    | Container path | `/app/venv/lib/python3.14/site-packages/music_assistant/providers/test_track_notes` |
 
-3. Restart the container, then add **Test Track Notes** under Settings > Plugins.
-4. Pick the AI engine in the settings of the plugin, or keep the default one.
+   Another image may use another Python version. `ls /app/venv/lib` in the console of the
+   container shows which.
+3. Restart the container and follow steps 3 and 4 above.
 
-If the plugin is not offered, the image may use another Python version. Check it in the console of
-the container with `ls /app/venv/lib`, and use that in the container path.
-
-### Music Assistant as a Home Assistant app (add-on)
-
-An app can not be given an extra folder, so there the plugin has to come from the
-[community catalog](https://github.com/music-assistant/community-catalog). This plugin is not
-listed there yet; see [Release](#release).
+Remove this path again before you install the plugin from the catalog.
 
 ## Use
 
-Open **Test Track Notes** in the main menu of Music Assistant, paste the address of an article and
-choose **Make playlist**.
+Open **Test Track Notes** under **Extras** in the menu of Music Assistant, paste the address of
+an article and choose **Make playlist**.
+
+The page opens in a tab of its own. From Music Assistant inside Home Assistant, that tab uses the
+address of Music Assistant on your home network, so it only loads while you are at home. The
+playlists, and **What to listen for** in the menu of a track, work everywhere.
 
 Headphonesty may refuse to give the page to a server. The plugin does not try to get around that.
 It asks you to paste the text instead: open the article in your browser, select everything, copy
@@ -66,7 +81,8 @@ To make a playlist again, delete it on the page first.
 - The text of the article goes to the AI engine you picked. Nothing about you or your music does.
 - Only `headphonesty.com` is ever fetched, and only the address you give.
 - Notes are kept in the data folder of Music Assistant, in `test_track_notes`. Removing the plugin
-  deletes the notes and leaves the playlists.
+  under Settings > Plugins deletes the notes and leaves the playlists. Removing it only in the
+  Marketplace keeps the notes, for when you install it again.
 
 ## Develop
 

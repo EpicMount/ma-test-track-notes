@@ -101,8 +101,8 @@
   <section id="home">
     <h1>Test Track Notes</h1>
     <p id="no-engine" class="panel warn" hidden>
-      Music Assistant has no AI engine yet, so articles can't be read. Pick one in the settings
-      of Music Assistant, under AI.
+      Music Assistant has no AI engine yet, so articles can't be read. Pick one under
+      Settings &gt; AI.
     </p>
     <form id="form" class="panel stack" hidden>
       <div>
@@ -213,7 +213,7 @@
     $("form").hidden = !state.can_edit || busy;
     $("build").disabled = !state.engine;
     $("job").hidden = !busy;
-    $("cancel").hidden = !state.can_edit;
+    $("cancel").hidden = !state.can_edit || Boolean(job && job.stage === "playlist");
     if (busy) {
       $("job-title").firstElementChild.textContent = job.title;
       $("job-stage").textContent = stageText(job);

@@ -28,7 +28,7 @@ from music_assistant_models.errors import (
     MusicAssistantError,
     ResourceTemporarilyUnavailable,
 )
-from music_assistant_models.media_items import Track
+from music_assistant_models.media_items import Playlist, Track
 
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
@@ -242,9 +242,8 @@ class TestTrackNotesProvider(PluginProvider):
         result = asdict(guide)
         for track in result["tracks"]:
             del track["ids"]
-        result["playlist_uri"] = (
-            f"library://playlist/{guide.playlist_id}" if guide.playlist_id else ""
-        )
+        playlist = await self._get_playlist(guide)
+        result["playlist_uri"] = playlist.uri if playlist else ""
         return result
 
     async def _answer_now(self, values: dict[str, Any]) -> dict[str, Any]:
@@ -292,7 +291,7 @@ class TestTrackNotesProvider(PluginProvider):
             )
         if await self._get_engine() is None:
             raise ActionUnavailable(
-                "There is no AI engine yet. Pick one in the settings of Music Assistant, under AI."
+                "There is no AI engine yet. Pick one in Music Assistant under Settings > AI."
             )
         self._job = Job(title=title or url or "Pasted article")
         self._task = self.mass.create_task(
@@ -305,6 +304,8 @@ class TestTrackNotesProvider(PluginProvider):
     async def _answer_cancel(self, _values: dict[str, Any]) -> dict[str, Any]:
         """Stop the work under way."""
         self._require(Scope.LIBRARY_WRITE)
+        if self._job and self._job.stage == "playlist":
+            raise ActionUnavailable("The playlist is almost done. You can delete it afterwards.")
         if self._task and not self._task.done():
             self._task.cancel()
         return {"cancelled": True}
@@ -332,13 +333,9 @@ class TestTrackNotesProvider(PluginProvider):
         """Delete a guide and its playlist."""
         self._require(Scope.LIBRARY_WRITE)
         guide = self._get_guide(values)
-        if guide.playlist_id:
-            try:
-                await self.mass.music.remove_item_from_library(
-                    MediaType.PLAYLIST, guide.playlist_id
-                )
-            except MediaNotFoundError:
-                self.logger.debug("The playlist of %s was already deleted", guide.guide_id)
+        # the user may have deleted the playlist already
+        if playlist := await self._get_playlist(guide):
+            await self.mass.music.remove_item_from_library(MediaType.PLAYLIST, playlist.item_id)
         await asyncio.to_thread(self._store.delete, guide.guide_id)
         return {"deleted": True}
 
@@ -492,7 +489,7 @@ class TestTrackNotesProvider(PluginProvider):
         return noted
 
     async def _create_playlist(self, guide: Guide) -> str:
-        """Create the playlist of a guide in Music Assistant and return its library id."""
+        """Create the playlist of a guide in Music Assistant and return the id it is kept under."""
         playlist = await self.mass.music.playlists.create_playlist(guide.title)
         uris = list(dict.fromkeys(track.uri for track in guide.tracks if track.uri))
         task_id = (await self.mass.music.playlists.add_playlist_tracks(playlist.item_id, uris)).id
@@ -509,13 +506,21 @@ class TestTrackNotesProvider(PluginProvider):
                     "Music Assistant could not add the songs to the playlist. You can still "
                     "play them from this page."
                 )
-        return playlist.item_id
+        return next(iter(playlist.provider_mappings)).item_id
 
     # helpers
 
     async def _get_engine(self) -> AIEngine | None:
         """Return the AI engine of the settings, or the default one."""
         return await resolve_ai_engine_setting(self.mass, self.config.get_value(CONF_AI_ENGINE))
+
+    async def _get_playlist(self, guide: Guide) -> Playlist | None:
+        """Return the playlist of a guide in the library, None when there is none (any more)."""
+        if guide.playlist_id is None:
+            return None
+        return await self.mass.music.playlists.get_library_item_by_prov_id(
+            guide.playlist_id, "builtin"
+        )
 
     def _get_guide(self, values: dict[str, Any]) -> Guide:
         """Return the guide a request names."""
