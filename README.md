@@ -7,6 +7,8 @@ Give it the address of a [Headphonesty](https://www.headphonesty.com) article. Y
 lists the songs and writes a short note for each from what the article says. The plugin then finds
 the songs in your own music sources and makes the playlist.
 
+![The page while a song plays: its note in large text, the songs of the article below it and the player controls at the bottom](docs/images/playing.png)
+
 - **Only lossless copies.** A copy in a lossy format, such as those of YouTube Music, is never used.
   Between lossless ones, it picks the recording the article means in the best quality. It tells
   when it only found another version, such as a live one, or no lossless copy.
@@ -18,6 +20,13 @@ the songs in your own music sources and makes the playlist.
   Tidal, Qobuz or another service, to listen outside of Music Assistant.
 - **Your own notes** on how each song sounded.
 - **What to listen for** in the menu of any track shows its note anywhere in the app.
+
+<p>
+  <img src="docs/images/start.png" alt="The start page, with the form for an article and the list of articles" width="68%">
+  <img src="docs/images/phone.png" alt="The page on a phone, in dark mode" width="27%">
+</p>
+
+The songs, covers and notes in the pictures are made up.
 
 This project is not affiliated with Headphonesty.
 
