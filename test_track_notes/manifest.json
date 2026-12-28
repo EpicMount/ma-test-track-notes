@@ -4,10 +4,10 @@
   "stage": "beta",
   "name": "Test Track Notes",
   "description": "Turn a Headphonesty article about test tracks into a playlist, with notes on what to listen for in each song. Reads the article you give it, sends its text to the AI engine you picked and finds the songs in your own music sources. Not affiliated with Headphonesty.",
-  "codeowners": ["@your-github-handle"],
+  "codeowners": ["@EpicMount"],
   "provides": ["fun"],
   "requirements": [],
-  "documentation": "https://github.com/your-github-handle/ma-test-track-notes#readme",
+  "documentation": "https://github.com/EpicMount/ma-test-track-notes#readme",
   "multi_instance": false,
   "icon": "mdi-headphones",
   "menu_actions": [
