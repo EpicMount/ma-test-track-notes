@@ -101,7 +101,7 @@ async def _add_engine(mass: MusicAssistant, url: str) -> None:
 @pytest.fixture
 async def user(mass: MusicAssistant) -> User:
     """Give the server an administrator."""
-    return await mass.webserver.auth.create_user("tj", role=UserRole.ADMIN)
+    return await mass.webserver.auth.create_user("admin", role=UserRole.ADMIN)
 
 
 @pytest.fixture
@@ -265,10 +265,10 @@ async def test_play_and_follow(plugin: Plugin) -> None:
         patch.object(queues, "get", return_value=object()),
         patch.object(queues, "play_media", AsyncMock()) as play,
     ):
-        body = {"id": job["guide_id"], "index": 1, "player_id": "lounge"}
+        body = {"id": job["guide_id"], "index": 1, "player_id": "speaker"}
         assert (await plugin.ask("api/play", body))[1] == {"playing": 1}
     assert play.await_args is not None
-    assert play.await_args.args[0] == "lounge"
+    assert play.await_args.args[0] == "speaker"
     assert play.await_args.args[1][0].endswith("track/0_0_1")
 
     now = (await plugin.ask("api/now?player_id=unknown"))[1]
@@ -276,8 +276,8 @@ async def test_play_and_follow(plugin: Plugin) -> None:
     song = await plugin.mass.music.get_item_by_uri(play.await_args.args[1][0])
     queue = Mock(state=PlaybackState.PLAYING, current_item=Mock(media_item=song))
     with (
-        patch.object(plugin.mass.players, "all_players", return_value=[Mock(player_id="lounge")]),
+        patch.object(plugin.mass.players, "all_players", return_value=[Mock(player_id="speaker")]),
         patch.object(queues, "get_active_queue", return_value=queue),
     ):
-        now = (await plugin.ask("api/now?player_id=lounge"))[1]
+        now = (await plugin.ask("api/now?player_id=speaker"))[1]
     assert now == {"guide_id": job["guide_id"], "index": 1, "playing": True}
