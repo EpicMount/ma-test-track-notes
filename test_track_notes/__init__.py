@@ -11,24 +11,25 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Awaitable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, override
 
 from aiohttp import web
 from music_assistant_models.auth import Scope
-from music_assistant_models.config_entries import ConfigActionResult
-from music_assistant_models.enums import MediaType, PlaybackState, QueueOption, TaskStatus
+from music_assistant_models.config_entries import ConfigActionResult, ConfigEntry
+from music_assistant_models.enums import ConfigEntryType
 from music_assistant_models.errors import (
     ActionUnavailable,
     InsufficientPermissions,
     InvalidDataError,
     MediaNotFoundError,
     MusicAssistantError,
-    ResourceTemporarilyUnavailable,
 )
-from music_assistant_models.media_items import Playlist, Track
+from music_assistant_models.media_items import Track
 
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
@@ -53,12 +54,15 @@ from .article import (
     parse_text,
     split_article,
 )
-from .extract import ArticleTrack, build_prompt, merge_tracks, parse_reply
-from .matching import artist_matches, pick_track, primary_artist, quality_label, title_matches
+from .engine import EngineCaller, EngineOnHoldError
+from .extract import AREAS, ArticleTrack, build_prompt, merge_tracks, parse_reply
+from .library import MusicLibrary
+from .matching import artist_matches, title_matches
+from .playback import QUEUE_ACTIONS, VOLUME_ACTIONS, Playback, is_same
 from .store import Guide, GuideStore, NotedTrack
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
+    from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.provider import ProviderManifest
 
     from music_assistant.mass import MusicAssistant
@@ -66,23 +70,22 @@ if TYPE_CHECKING:
     from music_assistant.models.plugin import AIEngine
 
 CONF_AI_ENGINE: Final = "ai_engine"
-# seconds the engine gets for one part of an article
-ENGINE_TIMEOUT: Final = 180
-# seconds between the attempts at one part, when the engine does not ask for a longer wait
-RETRY_WAIT: Final = 5
-SEARCH_LIMIT: Final = 15
-PLAYLIST_TIMEOUT: Final = 600
+CONF_ALLOW_LOSSY: Final = "allow_lossy"
+# how many looked up tracks are kept
+MAX_NOW: Final = 50
 MAX_BODY_CHARS: Final = 400_000
-_ACTIVE_TASK: Final = frozenset({TaskStatus.IDLE, TaskStatus.PENDING, TaskStatus.RUNNING})
-_FAILED_TASK: Final = frozenset({TaskStatus.FAILED, TaskStatus.CANCELLED})
+MAX_IMPRESSION_CHARS: Final = 500
+COVER_SIZE: Final = 320
+# a job in these stages is almost done, and stopping it would leave half a playlist
+FINAL_STAGES: Final = frozenset({"playlist", "saving"})
 
 
 @dataclass
 class Job:
-    """The article being worked on, as the page shows it."""
+    """The work under way, as the page shows it."""
 
     title: str
-    # reading, extracting, matching, playlist, done, failed or cancelled
+    # reading, extracting, matching, playlist, saving, done, failed or cancelled
     stage: str = "reading"
     done: int = 0
     total: int = 0
@@ -90,6 +93,8 @@ class Job:
     # the site refused to give the page, so the page offers to paste the text
     blocked: bool = False
     guide_id: str | None = None
+    # what came of it, when there is more to tell than that it is done
+    message: str = ""
 
     @property
     def active(self) -> bool:
@@ -125,18 +130,36 @@ class TestTrackNotesProvider(PluginProvider):
     engine_settings = (EngineSetting(EngineKind.TEXT, CONF_AI_ENGINE),)
 
     _store: GuideStore
+    _engines: EngineCaller
+    _library: MusicLibrary
+    _playback: Playback
     _page: str
     _job: Job | None = None
     _task: asyncio.Task[None] | None = None
+    # the guide and song found for each track that played, by the track and the guides there were
+    _now: dict[object, tuple[Guide, int] | None]
+    # the player each user picked last, as the page can not keep that itself
+    _last_player: dict[str, str]
+    # held while a guide is changed and written
+    _editing: asyncio.Lock
 
     @override
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
-        """Return the picker of the AI engine."""
-        return await create_ai_engine_config_entries(self.mass, CONF_AI_ENGINE)
+        """Return the picker of the AI engine, and whether lossy copies are fine."""
+        return (
+            *await create_ai_engine_config_entries(self.mass, CONF_AI_ENGINE),
+            ConfigEntry(key=CONF_ALLOW_LOSSY, type=ConfigEntryType.BOOLEAN, default_value=False),
+        )
 
     @override
     async def handle_async_init(self) -> None:
         """Read the guides and the page."""
+        self._engines = EngineCaller(self.mass, self.logger)
+        self._library = MusicLibrary(self.mass, self.logger)
+        self._playback = Playback(self.mass)
+        self._now = {}
+        self._last_player = {}
+        self._editing = asyncio.Lock()
         self._store = GuideStore(Path(self.mass.storage_path) / self.domain)
         await asyncio.to_thread(self._store.load)
         page = Path(__file__).with_name("page.html")
@@ -168,19 +191,20 @@ class TestTrackNotesProvider(PluginProvider):
         if action_id != "listening_notes":
             return await super().handle_menu_action(action_id, uri, player_id)
         item = await self.mass.music.get_item_by_uri(uri)
-        notes = [
-            track.listen_for
-            for guide in self._store.guides.values()
-            for track in guide.tracks
-            if track.listen_for and isinstance(item, Track) and _is_track(track, item)
-        ]
-        if not notes:
+        # the newest article first, which says it best
+        guides = list(reversed(self._store.guides.values()))
+        found = (
+            await asyncio.to_thread(_find_note, guides, item, noted_only=True)
+            if isinstance(item, Track)
+            else None
+        )
+        if found is None:
             return ConfigActionResult(
                 message="None of your articles has a note about this track.",
                 translation_key="no_notes",
             )
-        # the newest article last, which says it best
-        return ConfigActionResult(message=notes[-1])
+        guide, index = found
+        return ConfigActionResult(message=guide.tracks[index].listen_for)
 
     @override
     async def handle_page_request(self, request: web.Request, path: str) -> web.StreamResponse:
@@ -192,13 +216,19 @@ class TestTrackNotesProvider(PluginProvider):
         """
         if path == "" and request.method == "GET":
             return web.Response(text=self._page, content_type="text/html")
+        if path == "api/cover" and request.method == "GET":
+            return await self._answer_cover(dict(request.query))
         handlers = {
             ("GET", "api/state"): self._answer_state,
             ("GET", "api/guide"): self._answer_guide,
-            ("GET", "api/now"): self._answer_now,
+            ("GET", "api/player"): self._answer_player,
             ("POST", "api/build"): self._answer_build,
             ("POST", "api/cancel"): self._answer_cancel,
             ("POST", "api/play"): self._answer_play,
+            ("POST", "api/control"): self._answer_control,
+            ("POST", "api/save"): self._answer_save,
+            ("POST", "api/update"): self._answer_update,
+            ("POST", "api/impression"): self._answer_impression,
             ("POST", "api/delete"): self._answer_delete,
         }
         if (handler := handlers.get((request.method, path))) is None:
@@ -220,6 +250,7 @@ class TestTrackNotesProvider(PluginProvider):
         return {
             "can_edit": user is not None and has_scope(user, Scope.LIBRARY_WRITE),
             "can_play": user is not None and has_scope(user, Scope.QUEUES_CONTROL),
+            "can_volume": user is not None and has_scope(user, Scope.PLAYERS_CONTROL),
             "engine": engine.uid if engine else None,
             # the user can only pick what the server lets this user see
             "engines": [
@@ -229,12 +260,13 @@ class TestTrackNotesProvider(PluginProvider):
             ],
             "job": asdict(self._job) if self._job else None,
             "players": [
-                {"id": player.player_id, "name": player.state.name}
-                for player in sorted(
-                    self.mass.players.all_players(return_unavailable=False),
-                    key=lambda player: player.state.name.casefold(),
-                )
-                if self.mass.player_queues.get(player.player_id) is not None
+                {"id": player.player_id, "name": player.name}
+                for player in self._playback.get_players()
+            ],
+            "player": self._last_player.get(user.user_id, "") if user else "",
+            "services": [
+                {"id": service.instance_id, "name": service.name}
+                for service in self._library.get_services()
             ],
             "guides": [
                 {
@@ -244,7 +276,13 @@ class TestTrackNotesProvider(PluginProvider):
                     "created": guide.created,
                     "engine_name": guide.engine_name,
                     "total": len(guide.tracks),
-                    "found": sum(track.uri is not None for track in guide.tracks),
+                    "found": sum(self._is_playable(song) for song in guide.tracks),
+                    "areas": {
+                        area: count
+                        for area in AREAS
+                        if (count := sum(song.area == area for song in guide.tracks))
+                    },
+                    "covers": [index for index, song in enumerate(guide.tracks) if song.image][:4],
                 }
                 for guide in reversed(self._store.guides.values())
             ],
@@ -253,44 +291,100 @@ class TestTrackNotesProvider(PluginProvider):
     async def _answer_guide(self, values: dict[str, Any]) -> dict[str, Any]:
         """Return a guide with its notes."""
         guide = self._get_guide(values)
-        result = asdict(guide)
-        for track in result["tracks"]:
-            del track["ids"]
-        playlist = await self._get_playlist(guide)
-        result["playlist_uri"] = playlist.uri if playlist else ""
+        playlist = await self._library.get_playlist(guide.playlist_id, "builtin")
+        return {
+            "guide_id": guide.guide_id,
+            "title": guide.title,
+            "url": guide.url,
+            "engine_name": guide.engine_name,
+            "warnings": guide.warnings,
+            "playlist_uri": playlist.uri if playlist else "",
+            # made by an older version, or before the setting changed
+            "outdated": any(
+                song.uri and (not self._is_playable(song) or not song.duration)
+                for song in guide.tracks
+            ),
+            "saved": {
+                service: {"url": saved.url, "songs": saved.songs}
+                for service, saved in guide.saved.items()
+            },
+            "tracks": [
+                {
+                    "title": song.title,
+                    "artist": song.artist,
+                    "tests": song.tests,
+                    "area": song.area,
+                    "listen_for": song.listen_for,
+                    "impression": song.impression,
+                    "playable": self._is_playable(song),
+                    # a copy that is there, but not good enough to test with
+                    "only_lossy": bool(song.uri) and not self._is_playable(song),
+                    "found_as": song.found_as,
+                    "same_recording": song.same_recording,
+                    "quality": song.quality,
+                    "duration": song.duration,
+                    "cover": bool(song.image),
+                }
+                for song in guide.tracks
+            ],
+        }
+
+    async def _answer_cover(self, values: dict[str, Any]) -> web.StreamResponse:
+        """Return the cover of a song as an image."""
+        guide = self._store.guides.get(str(values.get("id")))
+        index = str(values.get("index"))
+        if guide is None or not index.isdecimal() or int(index) >= len(guide.tracks):
+            return web.Response(status=404)
+        song = guide.tracks[int(index)]
+        if not song.image:
+            return web.Response(status=404)
+        try:
+            cover = await self.mass.metadata.get_thumbnail(
+                song.image, song.image_provider, COVER_SIZE
+            )
+        except MusicAssistantError:
+            return web.Response(status=404)
+        assert isinstance(cover, bytes)
+        kind = "image/png" if cover.startswith(b"\x89PNG") else "image/jpeg"
+        return web.Response(body=cover, content_type=kind)
+
+    async def _answer_player(self, values: dict[str, Any]) -> dict[str, Any]:
+        """Return the state of a player, and which song of which guide it plays."""
+        player_id = str(values.get("player_id") or "")
+        result = self._playback.describe(player_id)
+        result |= {"guide_id": None, "index": None}
+        if (track := self._playback.get_track(player_id)) is None:
+            return result
+        # the page asks this every few seconds, so a track is only looked up once while it plays
+        key = (track.uri, str(values.get("id")), tuple(self._store.guides))
+        if key not in self._now:
+            guides = list(reversed(self._store.guides.values()))
+            # the guide the user looks at comes first, as two articles can name the same song
+            guides.sort(key=lambda guide: guide.guide_id != values.get("id"))
+            found = await asyncio.to_thread(_find_note, guides, track)
+            if len(self._now) >= MAX_NOW:
+                self._now.clear()
+            self._now[key] = found
+        if found := self._now[key]:
+            result["guide_id"], result["index"] = found[0].guide_id, found[1]
         return result
 
-    async def _answer_now(self, values: dict[str, Any]) -> dict[str, Any]:
-        """Return which song of which guide plays on a player the user may see."""
-        player_id = values.get("player_id")
-        visible = {player.player_id for player in self.mass.players.all_players()}
-        nothing: dict[str, Any] = {"guide_id": None, "index": None, "playing": False}
-        if player_id not in visible:
-            return nothing
-        queue = self.mass.player_queues.get_active_queue(str(player_id))
-        if queue is None or queue.state == PlaybackState.IDLE or queue.current_item is None:
-            return nothing
-        item = queue.current_item.media_item
-        if not isinstance(item, Track):
-            return nothing
-        guides = list(reversed(self._store.guides.values()))
-        # the guide the user looks at comes first, as two articles can name the same song
-        guides.sort(key=lambda guide: guide.guide_id != values.get("id"))
-        for guide in guides:
-            for index, track in enumerate(guide.tracks):
-                if _is_track(track, item):
-                    return {
-                        "guide_id": guide.guide_id,
-                        "index": index,
-                        "playing": queue.state == PlaybackState.PLAYING,
-                    }
-        return nothing
+    async def _answer_control(self, values: dict[str, Any]) -> dict[str, Any]:
+        """Carry out a transport or volume command."""
+        action = str(values.get("action"))
+        if action in QUEUE_ACTIONS:
+            self._require(Scope.QUEUES_CONTROL)
+        elif action in VOLUME_ACTIONS:
+            self._require(Scope.PLAYERS_CONTROL)
+        await self._playback.control(
+            str(values.get("player_id") or ""), action, values.get("value")
+        )
+        return {"done": True}
 
     async def _answer_build(self, values: dict[str, Any]) -> dict[str, Any]:
         """Start to make a playlist of an article."""
         self._require(Scope.LIBRARY_WRITE)
-        if self._job and self._job.active:
-            raise ActionUnavailable("Another article is still being read.")
+        self._check_idle()
         text, title = str(values.get("text") or ""), str(values.get("title") or "")[:200]
         address = str(values.get("url") or "").strip()
         # the address of a pasted article is only kept as a link when it is on Headphonesty
@@ -316,60 +410,113 @@ class TestTrackNotesProvider(PluginProvider):
                 "You already have notes of this article by this AI. Pick another AI, or delete "
                 "them to make them again."
             )
-        self._job = Job(title=title or url or "Pasted article")
-        self._task = self.mass.create_task(
-            self._run(
-                self._job, _Request(engine.uid, engine_display_name(engine), url, text, title)
-            ),
-            task_name="test_track_notes_build",
-            eager_start=False,
-        )
-        return {"started": True}
+        self._engines.check_hold(engine.uid)
+        job = Job(title=title or url or "Pasted article")
+        request = _Request(engine.uid, engine_display_name(engine), url, text, title)
+        return self._start(job, self._build(job, request))
 
     async def _answer_cancel(self, _values: dict[str, Any]) -> dict[str, Any]:
         """Stop the work under way."""
         self._require(Scope.LIBRARY_WRITE)
-        if self._job and self._job.stage == "playlist":
-            raise ActionUnavailable("The playlist is almost done. You can delete it afterwards.")
+        if self._job and self._job.stage in FINAL_STAGES:
+            raise ActionUnavailable("This is almost done.")
         if self._task and not self._task.done():
             self._task.cancel()
         return {"cancelled": True}
 
     async def _answer_play(self, values: dict[str, Any]) -> dict[str, Any]:
-        """Play a guide from one of its songs on."""
+        """Play a guide from one of its songs on, and that song from a given second on."""
         self._require(Scope.QUEUES_CONTROL)
         guide = self._get_guide(values)
-        index = values.get("index", 0)
-        if not isinstance(index, int) or not 0 <= index < len(guide.tracks):
-            raise InvalidDataError("There is no such song.")
+        index = self._get_index(guide, values)
+        position = values.get("position", 0)
+        if not isinstance(position, int) or position < 0:
+            raise InvalidDataError("That is not a time in the song.")
         player_id = str(values.get("player_id") or "")
-        if self.mass.player_queues.get(player_id) is None:
-            raise InvalidDataError("Pick a player first.")
-        uris = [track.uri for track in guide.tracks[index:] if track.uri]
-        if not uris:
+        self._playback.get_player(player_id)
+        songs = [song for song in guide.tracks if self._is_playable(song)]
+        # a song that can not be played is passed over for the next one
+        start = sum(self._is_playable(song) for song in guide.tracks[:index])
+        if start == len(songs):
             raise InvalidDataError("None of these songs is in your music sources.")
-        # the queue refuses a player this user may not use
-        await self.mass.player_queues.play_media(
-            player_id, list(uris), option=QueueOption.REPLACE, shuffle=False
-        )
-        return {"playing": len(uris)}
+        if user := get_current_user():
+            self._last_player[user.user_id] = player_id
+        await self._playback.play(player_id, songs, start, position)
+        return {"playing": len(songs)}
 
-    async def _answer_delete(self, values: dict[str, Any]) -> dict[str, Any]:
-        """Delete a guide and its playlist."""
+    async def _answer_save(self, values: dict[str, Any]) -> dict[str, Any]:
+        """Save one song, or all of them, to a playlist at a streaming service."""
         self._require(Scope.LIBRARY_WRITE)
         guide = self._get_guide(values)
-        # the user may have deleted the playlist already
-        if playlist := await self._get_playlist(guide):
-            await self.mass.music.remove_item_from_library(MediaType.PLAYLIST, playlist.item_id)
-        await asyncio.to_thread(self._store.delete, guide.guide_id)
+        service = str(values.get("service") or "")
+        names = {item.instance_id: item.name for item in self._library.get_services()}
+        if service not in names:
+            raise InvalidDataError("Choose a streaming service.")
+        if values.get("index") is None:
+            self._check_idle()
+            job = Job(title=guide.title, guide_id=guide.guide_id)
+            return self._start(job, self._save_all(job, guide, service, names[service]))
+        index = self._get_index(guide, values)
+        async with self._editing:
+            song = guide.tracks[index]
+            uri = await self._library.find_at_service(song, service)
+            if uri is None:
+                raise InvalidDataError(f"{names[service]} does not have {song.title}.")
+            await self._library.save_to_service(guide, service, {index: uri})
+            await asyncio.to_thread(self._store.save, guide)
+        return {"saved": guide.saved[service].songs, "url": guide.saved[service].url}
+
+    async def _answer_update(self, values: dict[str, Any]) -> dict[str, Any]:
+        """Look all songs of a guide up again, for a better copy or one that was missing."""
+        self._require(Scope.LIBRARY_WRITE)
+        guide = self._get_guide(values)
+        self._check_idle()
+        job = Job(title=guide.title, guide_id=guide.guide_id)
+        return self._start(job, self._update(job, guide))
+
+    async def _answer_impression(self, values: dict[str, Any]) -> dict[str, Any]:
+        """Keep what the user wrote about a song."""
+        self._require(Scope.LIBRARY_WRITE)
+        guide = self._get_guide(values)
+        index = self._get_index(guide, values)
+        text = str(values.get("text") or "").strip()
+        if len(text) > MAX_IMPRESSION_CHARS:
+            raise InvalidDataError(f"Keep it under {MAX_IMPRESSION_CHARS} characters.")
+        async with self._editing:
+            guide.tracks[index].impression = text
+            await asyncio.to_thread(self._store.save, guide)
+        return {"impression": text}
+
+    async def _answer_delete(self, values: dict[str, Any]) -> dict[str, Any]:
+        """Delete a guide and its playlist, and leave those at streaming services."""
+        self._require(Scope.LIBRARY_WRITE)
+        guide = self._get_guide(values)
+        if self._job and self._job.active and self._job.guide_id == guide.guide_id:
+            raise ActionUnavailable("Wait until the work on these notes is done.")
+        async with self._editing:
+            await self._library.delete_playlist(guide.playlist_id)
+            await asyncio.to_thread(self._store.delete, guide.guide_id)
         return {"deleted": True}
 
     # the work
 
-    async def _run(self, job: Job, request: _Request) -> None:
-        """Make a playlist of an article, and keep in the job how it goes."""
+    def _check_idle(self) -> None:
+        """Refuse to start when other work goes on."""
+        if self._job and self._job.active:
+            raise ActionUnavailable("Wait until the work on the other article is done.")
+
+    def _start(self, job: Job, work: Awaitable[Guide]) -> dict[str, Any]:
+        """Start work that takes a while, which the page follows through the job."""
+        self._job = job
+        self._task = self.mass.create_task(
+            self._run(job, work), task_name="test_track_notes_job", eager_start=False
+        )
+        return {"started": True}
+
+    async def _run(self, job: Job, work: Awaitable[Guide]) -> None:
+        """Do the work, and keep in the job how it goes."""
         try:
-            guide = await self._build(job, request)
+            guide = await work
         except asyncio.CancelledError:
             job.stage = "cancelled"
             raise
@@ -377,14 +524,75 @@ class TestTrackNotesProvider(PluginProvider):
             job.blocked = isinstance(err, ArticleBlockedError)
             job.error = str(err)
             job.stage = "failed"
-            self.logger.warning("Could not make a playlist of %s: %s", job.title, err)
+            self.logger.warning("Work on %s failed: %s", job.title, err)
         except Exception:
             job.error = "Something went wrong. The log of Music Assistant has the details."
             job.stage = "failed"
-            self.logger.exception("Could not make a playlist of %s", job.title)
+            self.logger.exception("Work on %s failed", job.title)
         else:
             job.guide_id = guide.guide_id
             job.stage = "done"
+
+    async def _find_all(self, job: Job, songs: Sequence[ArticleTrack]) -> list[NotedTrack]:
+        """Return the songs with the best copies the music sources have."""
+        job.stage, job.done, job.total = "matching", 0, len(songs)
+        lossless = not self.config.get_value(CONF_ALLOW_LOSSY)
+        found: list[NotedTrack] = []
+        # one by one, to go easy on the music services
+        for song in songs:
+            found.append(await self._library.find(song, lossless=lossless))
+            job.done += 1
+        return found
+
+    async def _update(self, job: Job, guide: Guide) -> Guide:
+        """Look all songs of a guide up again, and make its playlist of what was found."""
+        found = await self._find_all(
+            job,
+            [
+                ArticleTrack(song.title, song.artist, song.tests, song.listen_for, song.area)
+                for song in guide.tracks
+            ],
+        )
+        job.stage, job.done, job.total = "playlist", 0, 0
+        async with self._editing:
+            old = await self._library.get_playlist(guide.playlist_id, "builtin")
+            name = old.name if old else guide.title
+            playlist_id, warning = None, ""
+            if any(song.uri for song in found):
+                playlist_id, warning = await self._library.create_playlist(name, found)
+            # only once the new one is there
+            await self._library.delete_playlist(guide.playlist_id)
+            for song, known in zip(found, guide.tracks, strict=True):
+                song.impression = known.impression
+            guide.tracks, guide.playlist_id = found, playlist_id
+            if warning:
+                guide.warnings.append(warning)
+            self._now.clear()
+            await asyncio.to_thread(self._store.save, guide)
+        job.message = f"{sum(map(self._is_playable, found))} of {len(found)} songs found."
+        return guide
+
+    async def _save_all(self, job: Job, guide: Guide, service: str, name: str) -> Guide:
+        """Save all songs of a guide to a playlist at a streaming service."""
+        job.stage, job.total = "matching", len(guide.tracks)
+        async with self._editing:
+            uris: dict[int, str] = {}
+            missing: list[str] = []
+            for index, song in enumerate(guide.tracks):
+                if uri := await self._library.find_at_service(song, service):
+                    uris[index] = uri
+                else:
+                    missing.append(song.title)
+                job.done += 1
+            if not uris:
+                raise InvalidDataError(f"{name} has none of these songs.")
+            job.stage, job.done, job.total = "saving", 0, 0
+            await self._library.save_to_service(guide, service, uris)
+            await asyncio.to_thread(self._store.save, guide)
+        job.message = f"{len(uris)} of {len(guide.tracks)} songs are in your {name} playlist."
+        if missing:
+            job.message += f" Not on {name}: {', '.join(missing)}."
+        return guide
 
     async def _build(self, job: Job, request: _Request) -> Guide:
         """Read the article, find its songs and make the playlist."""
@@ -401,12 +609,7 @@ class TestTrackNotesProvider(PluginProvider):
                 "No test tracks were found in this article. If the page looked different than "
                 "usual, paste the text of the article instead."
             )
-        job.stage, job.done, job.total = "matching", 0, len(listed)
-        tracks: list[NotedTrack] = []
-        # one by one, to go easy on the music services
-        for song in listed:
-            tracks.append(await self._find(song))
-            job.done += 1
+        tracks = await self._find_all(job, listed)
         guide = Guide(
             guide_id=uuid.uuid4().hex,
             title=article.title,
@@ -419,9 +622,18 @@ class TestTrackNotesProvider(PluginProvider):
         )
         job.stage, job.done, job.total = "playlist", 0, 0
         if any(track.uri for track in tracks):
-            guide.playlist_id = await self._create_playlist(guide)
+            name = guide.title
+            # a second playlist of an article tells whose notes it goes with
+            if guide.url and any(other.url == guide.url for other in self._store.guides.values()):
+                name = f"{name} ({guide.engine_name.rpartition(' | ')[2]})"
+            guide.playlist_id, warning = await self._library.create_playlist(name, tracks)
+            if warning:
+                warnings.append(warning)
         else:
-            warnings.append("None of the songs is in your music sources, so there is no playlist.")
+            warnings.append(
+                "None of the songs is in your music sources in a quality you allow, so there is "
+                "no playlist."
+            )
         await asyncio.to_thread(self._store.save, guide)
         return guide
 
@@ -432,114 +644,34 @@ class TestTrackNotesProvider(PluginProvider):
         parts = split_article(article)
         job.stage, job.done, job.total = "extracting", 0, len(parts)
         found: list[list[ArticleTrack]] = []
-        failed: MusicAssistantError | None = None
-        failures = 0
+        unread = 0
         for number, text in enumerate(parts, start=1):
             prompt = build_prompt(article.title[:200], text, number, len(parts))
             try:
-                found.append(await self._ask(engine, prompt, text))
-            except ActionUnavailable:
-                raise
-            except MusicAssistantError as err:
-                failed = err
-                failures += 1
+                found.append(
+                    await self._engines.ask(engine, prompt, partial(parse_reply, text=text))
+                )
+            except EngineOnHoldError as err:
+                # never on with the next part: the engine is to be left alone
+                if not any(found):
+                    raise
+                warnings.append(
+                    f"{err} Only the first {number - 1} of the {len(parts)} parts of this article "
+                    "were read, so songs are missing. Delete these notes to make them again."
+                )
+                break
+            except InvalidDataError:
+                # the engine works and only this reply was no use
+                unread += 1
             job.done = number
-        if failed and failures == len(parts):
-            raise failed
-        if failures:
+        if unread == len(parts):
+            raise InvalidDataError("The AI engine did not answer in a way that can be used.")
+        if unread:
             warnings.append(
-                f"The AI engine could not read {failures} of the {len(parts)} parts of this "
+                f"The AI engine could not read {unread} of the {len(parts)} parts of this "
                 "article, so songs may be missing."
             )
         return merge_tracks(found)
-
-    async def _ask(self, uid: str, prompt: str, text: str) -> list[ArticleTrack]:
-        """Return the songs in one part of the article, trying a second time when that fails."""
-        for attempt in range(2):
-            engine = await resolve_ai_engine(self.mass, uid)
-            if engine is None:
-                raise ActionUnavailable("The AI engine is no longer available.")
-            try:
-                reply = await self._query(engine, prompt)
-                return parse_reply(reply, text)
-            except ActionUnavailable:
-                raise
-            except MusicAssistantError as err:
-                if attempt:
-                    raise
-                wait = err.backoff_time if isinstance(err, ResourceTemporarilyUnavailable) else 0
-                # a long wait is for the user to decide on
-                if wait > ENGINE_TIMEOUT:
-                    raise
-                await asyncio.sleep(max(wait, RETRY_WAIT))
-        raise AssertionError  # the second attempt returns or raises
-
-    async def _query(self, engine: AIEngine, prompt: str) -> str:
-        """Return the reply of the AI engine to a prompt."""
-        # Music Assistant 2.12 and later share out the calls to an engine: a background call
-        # waits for its turn where an article has more parts than fit in a minute
-        if query := getattr(self.mass.ai, "query_text_engine", None):
-            return str(await query(prompt, timeout=ENGINE_TIMEOUT, engine=engine, background=True))
-        try:
-            async with asyncio.timeout(ENGINE_TIMEOUT):
-                return await engine.provider.ai_query(prompt, engine_id=engine.id)
-        except MusicAssistantError:
-            raise
-        except TimeoutError as err:
-            raise ResourceTemporarilyUnavailable("The AI engine did not reply in time.") from err
-        # the engine is another plugin, which can fail in any way
-        except Exception as err:
-            self.logger.warning("The AI engine failed: %s", type(err).__name__)
-            raise ResourceTemporarilyUnavailable("The AI engine could not answer.") from err
-
-    async def _find(self, song: ArticleTrack) -> NotedTrack:
-        """Return a song with the best track the music sources have for it."""
-        noted = NotedTrack(song.title, song.artist, song.tests, song.listen_for)
-        queries = [f"{song.artist} - {song.title}"]
-        if (first := primary_artist(song.artist)) != song.artist:
-            queries.append(f"{first} - {song.title}")
-        for query in queries:
-            try:
-                results = await self.mass.music.search(query, [MediaType.TRACK], SEARCH_LIMIT)
-            except MusicAssistantError as err:
-                self.logger.warning("Could not search for a song: %s", type(err).__name__)
-                continue
-            candidates = [item for item in results.tracks if isinstance(item, Track)]
-            if (picked := pick_track(song.title, song.artist, candidates)) is None:
-                continue
-            track, noted.same_recording = picked
-            noted.uri = track.uri
-            artists = ", ".join(artist.name for artist in track.artists)
-            version = f" ({track.version})" if track.version else ""
-            noted.found_as = f"{artists} \u2013 {track.name}{version}"
-            noted.quality = quality_label(track.provider_mappings)
-            noted.ids = sorted(_track_ids(track))
-            break
-        return noted
-
-    async def _create_playlist(self, guide: Guide) -> str:
-        """Create the playlist of a guide in Music Assistant and return the id it is kept under."""
-        name = guide.title
-        # a second playlist of an article tells whose notes it goes with
-        if guide.url and any(other.url == guide.url for other in self._store.guides.values()):
-            name = f"{name} ({guide.engine_name.rpartition(' | ')[2]})"
-        playlist = await self.mass.music.playlists.create_playlist(name)
-        uris = list(dict.fromkeys(track.uri for track in guide.tracks if track.uri))
-        task_id = (await self.mass.music.playlists.add_playlist_tracks(playlist.item_id, uris)).id
-        try:
-            async with asyncio.timeout(PLAYLIST_TIMEOUT):
-                # a task has no event to wait for
-                while (task := self.mass.tasks.get_task(task_id)).status in _ACTIVE_TASK:  # noqa: ASYNC110
-                    await asyncio.sleep(0.25)
-        except TimeoutError:
-            guide.warnings.append("Music Assistant is still adding songs to the playlist.")
-        else:
-            if task.status in _FAILED_TASK:
-                guide.warnings.append(
-                    "Music Assistant could not add the songs to the playlist. You can still "
-                    "play them from this page."
-                )
-        return next(iter(playlist.provider_mappings)).item_id
 
     # helpers
 
@@ -559,13 +691,22 @@ class TestTrackNotesProvider(PluginProvider):
             return await resolve_ai_engine(self.mass, picked)
         return await resolve_ai_engine_setting(self.mass, self.config.get_value(CONF_AI_ENGINE))
 
-    async def _get_playlist(self, guide: Guide) -> Playlist | None:
-        """Return the playlist of a guide in the library, None when there is none (any more)."""
-        if guide.playlist_id is None:
-            return None
-        return await self.mass.music.playlists.get_library_item_by_prov_id(
-            guide.playlist_id, "builtin"
+    def _is_playable(self, song: NotedTrack) -> bool:
+        """Return whether a song was found in a quality the settings allow."""
+        return song.uri is not None and (
+            song.lossless or bool(self.config.get_value(CONF_ALLOW_LOSSY))
         )
+
+    def _get_index(self, guide: Guide, values: dict[str, Any]) -> int:
+        """Return which song of a guide a request names."""
+        index = values.get("index", 0)
+        if (
+            isinstance(index, bool)
+            or not isinstance(index, int)
+            or not 0 <= index < len(guide.tracks)
+        ):
+            raise InvalidDataError("There is no such song.")
+        return index
 
     def _get_guide(self, values: dict[str, Any]) -> Guide:
         """Return the guide a request names."""
@@ -580,20 +721,32 @@ class TestTrackNotesProvider(PluginProvider):
             raise InsufficientPermissions("Your account may not do this.")
 
 
-def _track_ids(track: Track) -> set[str]:
-    """Return the ids of a track at its music sources and in the library."""
-    ids = {f"{mapping.provider_instance}:{mapping.item_id}" for mapping in track.provider_mappings}
-    return ids | {f"{track.provider}:{track.item_id}"}
+def _find_note(
+    guides: Sequence[Guide], track: Track, *, noted_only: bool = False
+) -> tuple[Guide, int] | None:
+    """
+    Return the first guide that holds a track, and which of its songs it is.
 
+    Compares the names of all songs in the worst case, so it runs in a thread.
 
-def _is_track(noted: NotedTrack, track: Track) -> bool:
-    """Return whether a song of a guide is this track."""
-    if noted.uri is None:
-        return False
-    if _track_ids(track) & set(noted.ids):
-        return True
-    # the same song from another music source
-    return title_matches(noted.title, track.name) and artist_matches(noted.artist, track.artists)
+    :param guides: The guides, in the order to look in.
+    :param track: The track.
+    :param noted_only: Leave out songs without a note.
+    """
+    for guide in guides:
+        songs = [
+            (index, song)
+            for index, song in enumerate(guide.tracks)
+            if song.uri is not None and (song.listen_for or not noted_only)
+        ]
+        for index, song in songs:
+            if is_same(song, track):
+                return guide, index
+        for index, song in songs:
+            # the same song from another music source
+            if title_matches(song.title, track.name) and artist_matches(song.artist, track.artists):
+                return guide, index
+    return None
 
 
 async def _read_body(request: web.Request) -> dict[str, Any]:

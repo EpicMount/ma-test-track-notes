@@ -7,11 +7,17 @@ Give it the address of a [Headphonesty](https://www.headphonesty.com) article. Y
 lists the songs and writes a short note for each from what the article says. The plugin then finds
 the songs in your own music sources and makes the playlist.
 
-- The page shows each song with its note, and plays from any song on the player you choose.
-- While you listen, the note of the current song shows in large text at the top.
+- **Only lossless copies.** A copy in a lossy format, such as those of YouTube Music, is never used.
+  Between lossless ones, it picks the recording the article means in the best quality. It tells
+  when it only found another version, such as a live one, or no lossless copy.
+- **A page to listen with.** The note of the song that plays is large enough to read from your
+  seat, in the colour of what to listen for: bass, mids, treble, soundstage or dynamics.
+- **Transport controls** for the player you choose: play, pause, skip, seek, repeat and volume. The
+  times in a note are buttons that play the song from there.
+- **Save to your streaming service.** Add the song that plays, or all of them, to a playlist at
+  Tidal, Qobuz or another service, to listen outside of Music Assistant.
+- **Your own notes** on how each song sounded.
 - **What to listen for** in the menu of any track shows its note anywhere in the app.
-- Where a song has several versions, it picks the original recording in the best quality. It says
-  so when only another version, such as a live one, was found, or when a song was not found.
 
 This project is not affiliated with Headphonesty.
 
@@ -98,6 +104,19 @@ Headphonesty may refuse to give the page to a server. The plugin does not try to
 It asks you to paste the text instead: open the article in your browser, select everything, copy
 it and paste it. That works for articles from other sites too.
 
+**Look for songs again** searches for all songs of an article once more, for example after you
+added a music source. It replaces the playlist and keeps the notes, yours included. Use it once for
+articles you made with version 0.1, as that also took lossy copies.
+
+**Save to** a streaming service works with each service that Music Assistant can make playlists
+at. It makes one playlist per article there and adds to it. Deleting an article leaves it alone.
+
+The keys space, N, P and the left and right arrows play or pause, skip, and seek by 10 seconds.
+
+The panel of the song that plays warns when your music source sends it in a lossy format after
+all. That happens when the quality is set too low in the settings of that source. To use lossy
+copies on purpose, turn on **Allow lossy copies** in the settings of the plugin.
+
 To make a playlist again with the same AI, delete it on the page first.
 
 ## Privacy
@@ -124,7 +143,10 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run cod
 |---|---|
 | `article.py` | Fetches a page, takes its text out and cuts it into parts |
 | `extract.py` | The prompt for the AI engine, and the check of its answer |
+| `engine.py` | Asks the AI engine, and keeps to the waits it asks for |
 | `matching.py` | Picks the right version of a song from the search results |
+| `library.py` | Finds the songs, and makes the playlists here and at streaming services |
+| `playback.py` | Controls the player and tells what it plays |
 | `store.py` | Keeps the notes on disk |
 | `__init__.py` | The plugin: the work from article to playlist, and the API of the page |
 | `page.html` | The page |

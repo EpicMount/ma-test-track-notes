@@ -1,7 +1,7 @@
 {
   "manifest": {
     "name": "Test Track Notes",
-    "description": "Turn a Headphonesty article about test tracks into a playlist, with notes on what to listen for in each song. Reads the article you give it, sends its text to the AI engine you picked and finds the songs in your own music sources. Not affiliated with Headphonesty."
+    "description": "Turn a Headphonesty article about test tracks into a playlist, with notes on what to listen for in each song. Reads the article you give it, sends its text to the AI engine you picked, finds lossless copies of the songs in your own music sources and plays them. When you ask, it also saves songs to a playlist at your streaming service. Not affiliated with Headphonesty."
   },
   "menu_actions": {
     "listening_notes": {
@@ -13,5 +13,11 @@
   },
   "page": {
     "label": "Test Track Notes"
+  },
+  "config_entries": {
+    "allow_lossy": {
+      "label": "Allow lossy copies",
+      "description": "Also use songs in formats such as MP3, AAC and Ogg when no lossless copy is found. Leave this off to judge equipment by."
+    }
   }
 }

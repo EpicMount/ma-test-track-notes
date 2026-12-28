@@ -1,10 +1,18 @@
 """Tests of finding the songs of an article among search results."""
 
+from dataclasses import replace
+
 import pytest
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import Artist, AudioFormat, ProviderMapping, Track
 
-from test_track_notes.matching import pick_track, primary_artist, quality_label, title_matches
+from test_track_notes.matching import (
+    best_mapping,
+    pick_track,
+    primary_artist,
+    quality_label,
+    title_matches,
+)
 
 
 def _track(
@@ -38,7 +46,27 @@ def test_the_recording_goes_before_quality() -> None:
     assert pick_track("Angel", "Massive Attack", [live, studio, better]) == (better, True)
     assert pick_track("Angel", "Massive Attack", [live]) == (live, False)
     assert pick_track("Angel (Live)", "Massive Attack", [live]) == (live, True)
-    assert quality_label(better.provider_mappings) == "FLAC 24/96"
+    mapping = best_mapping(better.provider_mappings)
+    assert mapping is not None
+    assert quality_label(mapping.audio_format) == "FLAC 24/96"
+
+
+def test_lossy_copies_are_refused() -> None:
+    """A copy in a lossy or unknown format never counts, unless the user allows it."""
+    track = _track("Angel")
+    lossless = next(iter(track.provider_mappings))
+    formats = (ContentType.M4A, ContentType.MP3, ContentType.OGG, ContentType.UNKNOWN)
+    lossy = [
+        replace(lossless, item_id=kind.value, audio_format=AudioFormat(content_type=kind))
+        for kind in formats
+    ]
+    track.provider_mappings = set(lossy)
+    assert pick_track("Angel", "Massive Attack", [track]) is None
+    assert pick_track("Angel", "Massive Attack", [track], lossless=False) == (track, True)
+    # a track that is there in both is played from the lossless copy
+    track.provider_mappings = {*lossy, lossless}
+    assert pick_track("Angel", "Massive Attack", [track]) == (track, True)
+    assert best_mapping(track.provider_mappings) == lossless
 
 
 def test_wrong_songs_are_refused() -> None:

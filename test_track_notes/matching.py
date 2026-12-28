@@ -11,7 +11,7 @@ from .extract import normalize
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from music_assistant_models.media_items import ItemMapping, ProviderMapping, Track
+    from music_assistant_models.media_items import AudioFormat, ItemMapping, ProviderMapping, Track
 
 # never what an article means, unless it says so
 _REFUSED: Final = frozenset(
@@ -61,7 +61,9 @@ def primary_artist(artist: str) -> str:
     return next((part for part in _CREDIT_SPLIT.split(artist) if part), artist)
 
 
-def pick_track(title: str, artist: str, candidates: Iterable[Track]) -> tuple[Track, bool] | None:
+def pick_track(
+    title: str, artist: str, candidates: Iterable[Track], *, lossless: bool = True
+) -> tuple[Track, bool] | None:
     """
     Return the best candidate for a song, and whether it is the recording the article means.
 
@@ -70,6 +72,7 @@ def pick_track(title: str, artist: str, candidates: Iterable[Track]) -> tuple[Tr
     :param title: The title in the article.
     :param artist: The artist in the article.
     :param candidates: The tracks a search found, the most relevant first.
+    :param lossless: Leave out tracks that no music source has in a lossless format.
     """
     wanted = f"{title} {artist}"
     best: tuple[tuple[bool, bool, int], Track] | None = None
@@ -78,12 +81,14 @@ def pick_track(title: str, artist: str, candidates: Iterable[Track]) -> tuple[Tr
             continue
         if not title_matches(title, track.name):
             continue
+        if (mapping := best_mapping(track.provider_mappings, lossless=lossless)) is None:
+            continue
         description = f"{track.name} {track.version}"
         if _words(description, _REFUSED) - _words(wanted, _REFUSED):
             continue
         same = not (_versions(description) - _versions(wanted))
         exact = normalize(title) == normalize(track.name)
-        rank = (same, exact, best_quality(track.provider_mappings))
+        rank = (same, exact, mapping.quality)
         # a later candidate has to be better, as the search puts the most relevant first
         if best is None or rank > best[0]:
             best = (rank, track)
@@ -130,23 +135,38 @@ def artist_matches(wanted: str, found: Iterable[ItemMapping | object]) -> bool:
     )
 
 
-def best_quality(mappings: Iterable[ProviderMapping]) -> int:
-    """Return the quality score of the best version of a track that can be played."""
-    return max((mapping.quality for mapping in mappings if mapping.available), default=0)
+def is_lossless(audio: AudioFormat) -> bool:
+    """Return whether a format is lossless; one that is not known does not count as such."""
+    return audio.content_type.is_lossless() or audio.codec_type.is_lossless()
 
 
-def quality_label(mappings: Iterable[ProviderMapping]) -> str:
-    """Return the best audio format of a track, such as "FLAC 24/96", "" when it is not known."""
-    mapping = max(
-        (mapping for mapping in mappings if mapping.available),
+def best_mapping(
+    mappings: Iterable[ProviderMapping], *, lossless: bool = True
+) -> ProviderMapping | None:
+    """
+    Return the copy of a track in the best quality that can be played.
+
+    :param mappings: The copies of the track at the music sources.
+    :param lossless: Leave out copies in a lossy or unknown format.
+    """
+    return max(
+        (
+            mapping
+            for mapping in mappings
+            if mapping.available and (not lossless or is_lossless(mapping.audio_format))
+        ),
         key=lambda mapping: mapping.quality,
         default=None,
     )
-    if mapping is None or mapping.audio_format.content_type.value in {"", "?"}:
+
+
+def quality_label(audio: AudioFormat) -> str:
+    """Return an audio format as text, such as "FLAC 24/96", "" when it is not known."""
+    if audio.content_type.value in {"", "?"}:
         return ""
-    audio = mapping.audio_format
-    name = audio.content_type.value.upper()
-    if audio.content_type.is_lossless() or audio.codec_type.is_lossless():
+    codec = audio.codec_type if audio.codec_type.value not in {"", "?"} else audio.content_type
+    name = "PCM" if codec.is_pcm() else codec.value.upper()
+    if is_lossless(audio):
         return f"{name} {audio.bit_depth}/{audio.sample_rate / 1000:g}"
     return f"{name} {audio.bit_rate} kbps" if audio.bit_rate else name
 
