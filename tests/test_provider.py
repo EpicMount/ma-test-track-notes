@@ -6,6 +6,7 @@ import json
 import sys
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -71,11 +72,12 @@ async def _ai_service(ai_query: AsyncMock) -> AsyncGenerator[str]:
     """Run a service with the API of OpenAI that answers what the mock returns for the prompt."""
 
     async def models(_request: web.Request) -> web.Response:
-        return web.json_response({"data": [{"id": "fake-model"}]})
+        return web.json_response({"data": [{"id": "fake-model"}, {"id": "other-model"}]})
 
     async def chat(request: web.Request) -> web.Response:
-        prompt = (await request.json())["messages"][-1]["content"]
-        reply = {"role": "assistant", "content": await ai_query(prompt)}
+        body = await request.json()
+        answer = await ai_query(body["messages"][-1]["content"], body["model"])
+        reply = {"role": "assistant", "content": answer}
         return web.json_response({"choices": [{"message": reply, "finish_reason": "stop"}]})
 
     app = web.Application()
@@ -90,7 +92,7 @@ async def _add_engine(mass: MusicAssistant, url: str) -> None:
     forms: tuple[dict[str, Any], ...] = (
         {"service": "custom"},
         {"base_url": url},
-        {"models": ["fake-model"], "image_models": []},
+        {"models": ["fake-model", "other-model"], "image_models": []},
     )
     for values in forms:
         assert step.flow_id is not None
@@ -222,6 +224,44 @@ async def test_engine_gets_a_second_attempt(plugin: Plugin) -> None:
     assert job["error"]
 
 
+async def test_pick_the_ai(plugin: Plugin) -> None:
+    """The user picks the AI per article, and two of them can read the same article."""
+    _, state = await plugin.ask("api/state")
+    engines = {engine["name"].rpartition(" | ")[2]: engine["id"] for engine in state["engines"]}
+    assert set(engines) == {"fake-model", "other-model"}
+    assert state["engine"] == engines["fake-model"]
+    article = {"url": "https://www.headphonesty.com/songs/", "text": ARTICLE, "title": "Bass"}
+
+    names = []
+    for engine, model in (("", "fake-model"), (engines["other-model"], "other-model")):
+        job = await plugin.build(**article, engine=engine)
+        assert job["stage"] == "done", job
+        assert plugin.ai_query.await_args is not None
+        assert plugin.ai_query.await_args.args[1] == model
+        _, guide = await plugin.ask(f"api/guide?id={job['guide_id']}")
+        assert guide["engine_name"].endswith(f" | {model}")
+        names.append((await plugin.mass.music.get_item_by_uri(guide["playlist_uri"])).name)
+    assert names == ["Bass", "Bass (other-model)"]
+
+    for engine, message in (("", "by this AI"), ("gone", "no longer available")):
+        status, answer = await plugin.ask("api/build", {**article, "engine": engine})
+        assert status == 400
+        assert message in answer["error"]
+
+
+async def test_notes_of_the_first_version(plugin: Plugin) -> None:
+    """Notes that version 0.1.0 wrote, without the name of the AI, are still read."""
+    job = await plugin.build(text=ARTICLE, title="Bass")
+    path = Path(plugin.mass.storage_path) / DOMAIN / f"{job['guide_id']}.json"
+    content = json.loads(path.read_text(encoding="utf-8"))
+    del content["engine"], content["engine_name"]
+    path.write_text(json.dumps(content), encoding="utf-8")
+    plugin.provider._store.load()  # noqa: SLF001
+    _, guide = await plugin.ask(f"api/guide?id={job['guide_id']}")
+    assert guide["engine_name"] == ""
+    assert guide["tracks"][0]["listen_for"] == "Wait for 2:45."
+
+
 async def test_refused_page_offers_to_paste(plugin: Plugin) -> None:
     """When the site refuses the server, the page learns that pasting the text helps."""
     module = f"music_assistant.providers.{DOMAIN}"
@@ -254,6 +294,8 @@ async def test_guest_can_not_change_anything(plugin: Plugin) -> None:
     )
     plugin.page = f"{plugin.page.split('/provider_page/')[0]}/{address}"
     assert (await plugin.ask("api/build", {"text": ARTICLE}))[0] == 403
+    # a guest sees the AI that is used, and not the others of the server
+    assert len((await plugin.ask("api/state"))[1]["engines"]) == 1
     assert (await plugin.ask("api/delete", {"id": "x"}))[0] == 403
 
 

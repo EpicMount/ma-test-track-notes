@@ -46,6 +46,9 @@ class Guide:
     # its number in the library, which names another playlist once the library was rebuilt
     playlist_id: str | None = None
     warnings: list[str] = field(default_factory=list)
+    # the AI engine that wrote the notes, by id and by name; version 0.1.0 did not keep it
+    engine: str = ""
+    engine_name: str = ""
 
     @classmethod
     def from_json(cls, content: dict[str, Any]) -> Self:

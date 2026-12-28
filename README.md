@@ -18,13 +18,38 @@ This project is not affiliated with Headphonesty.
 ## What you need
 
 - Music Assistant 2.11 or later. Tested with 2.11.3 and the 2.12 nightly of 27 December 2026.
-- An AI engine in Music Assistant, either:
-  - **Claude through Home Assistant**: add the Anthropic integration to Home Assistant with an AI
-    Task. The Music Assistant app for Home Assistant finds it by itself; a server that runs
-    elsewhere needs its Home Assistant plugin connected first; or
-  - the **OpenAI Compatible** plugin of Music Assistant, for OpenAI, OpenRouter, Ollama and others.
+- An AI engine in Music Assistant, of your choice: see [Choose your AI](#choose-your-ai).
 
 An article of 50 songs takes around 6 to 10 AI requests. Your AI provider may charge for them.
+
+## Choose your AI
+
+The plugin works with any text engine Music Assistant has. It is not tied to one company, and a
+model on your own computer works too.
+
+| To use | Connect it with |
+|---|---|
+| Claude | The Anthropic integration of Home Assistant, with an AI Task |
+| Gemini | The Google Gemini integration of Home Assistant, with an AI Task |
+| ChatGPT | The OpenAI integration of Home Assistant, with an AI Task, or the **OpenAI Compatible** plugin of Music Assistant |
+| A local model | Ollama or LM Studio, with the **OpenAI Compatible** plugin; or the Ollama integration of Home Assistant, with an AI Task |
+| OpenRouter, Groq, Together and others | The **OpenAI Compatible** plugin |
+
+The Music Assistant app for Home Assistant finds the AI Tasks by itself. A server that runs
+elsewhere needs its Home Assistant plugin connected first.
+
+Which one is used:
+
+1. The one you pick on the page, for that article. Only users who may see the settings of the
+   server can pick.
+2. Else the one in the settings of the plugin.
+3. Else the default text engine under Settings > AI.
+
+To compare two of them, make a playlist of the same article with each. The page shows which AI
+wrote the notes.
+
+A small local model can miss songs, or answer in a way the plugin can not read. It has about two
+to three minutes for each part of an article, so a slow computer may run out of time.
 
 ## Install
 
@@ -39,8 +64,7 @@ the [community catalog](https://github.com/music-assistant/community-catalog), w
 2. Find **Test Track Notes** and install it. A server reads the catalog once a day, so a new
    plugin can take a day to show up.
 3. Add it like any other plugin, under Settings > Plugins.
-4. Check that Settings > AI has a default text engine. The settings of the plugin can pick
-   another one.
+4. Check that Settings > AI has a default text engine, or pick one in the settings of the plugin.
 
 ### By hand, in Docker
 
@@ -74,11 +98,12 @@ Headphonesty may refuse to give the page to a server. The plugin does not try to
 It asks you to paste the text instead: open the article in your browser, select everything, copy
 it and paste it. That works for articles from other sites too.
 
-To make a playlist again, delete it on the page first.
+To make a playlist again with the same AI, delete it on the page first.
 
 ## Privacy
 
-- The text of the article goes to the AI engine you picked. Nothing about you or your music does.
+- The text of the article goes to the AI engine you picked, which can be one on your own network.
+  Nothing about you or your music does.
 - Only `headphonesty.com` is ever fetched, and only the address you give.
 - Notes are kept in the data folder of Music Assistant, in `test_track_notes`. Removing the plugin
   under Settings > Plugins deletes the notes and leaves the playlists. Removing it only in the

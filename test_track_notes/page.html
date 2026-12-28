@@ -101,8 +101,8 @@
   <section id="home">
     <h1>Test Track Notes</h1>
     <p id="no-engine" class="panel warn" hidden>
-      Music Assistant has no AI engine yet, so articles can't be read. Pick one under
-      Settings &gt; AI.
+      Music Assistant has no AI yet, so articles can't be read. Connect one, such as Claude, Gemini,
+      ChatGPT or a local model, and pick it under Settings &gt; AI.
     </p>
     <form id="form" class="panel stack" hidden>
       <div>
@@ -112,6 +112,10 @@
             placeholder="https://www.headphonesty.com/…">
           <button id="build">Make playlist</button>
         </div>
+      </div>
+      <div id="engine-field">
+        <label for="engine">AI that writes the notes</label>
+        <select id="engine"></select>
       </div>
       <button id="show-paste" type="button" class="link" aria-expanded="false">Paste the text instead</button>
       <div id="paste" class="stack" hidden>
@@ -209,9 +213,10 @@
   function renderHome() {
     const job = state.job;
     const busy = Boolean(job && !["done", "failed", "cancelled"].includes(job.stage));
-    $("no-engine").hidden = Boolean(state.engine) || !state.can_edit;
+    $("no-engine").hidden = state.engines.length > 0 || !state.can_edit;
     $("form").hidden = !state.can_edit || busy;
-    $("build").disabled = !state.engine;
+    $("build").disabled = !state.engines.length;
+    renderEngines();
     $("job").hidden = !busy;
     $("cancel").hidden = !state.can_edit || Boolean(job && job.stage === "playlist");
     if (busy) {
@@ -231,11 +236,23 @@
       button.type = "button";
       const date = new Date(entry.created).toLocaleDateString();
       button.append(element("span", `${entry.found} of ${entry.total} songs found, ${date}`, "muted"));
+      if (entry.engine_name) button.append(element("span", `Notes by ${entry.engine_name}`, "muted"));
       button.onclick = () => openGuide(entry.id);
       item.append(button);
       return item;
     }));
     return busy;
+  }
+
+  // keep what the user picked, else show the one the settings pick
+  function renderEngines() {
+    const select = $("engine");
+    const picked = select.value || state.engine || "";
+    const options = state.engines.map(({ id, name }) => new Option(name, id));
+    if (!state.engine) options.unshift(new Option("Choose an AI", ""));
+    select.replaceChildren(...options);
+    select.value = state.engines.some(({ id }) => id === picked) ? picked : state.engine || "";
+    $("engine-field").hidden = !state.engines.length;
   }
 
   async function refresh() {
@@ -290,7 +307,7 @@
     $("guide-title").textContent = guide.title;
     ma?.setTitle?.(guide.title);
     const found = guide.tracks.filter((track) => track.uri).length;
-    $("guide-info").textContent = `${found} of ${guide.tracks.length} songs found. Notes written by AI from the article. `;
+    $("guide-info").textContent = `${found} of ${guide.tracks.length} songs found. Notes written from the article by ${guide.engine_name || "AI"}. `;
     if (guide.url) {
       const link = element("a", "Read the article");
       link.href = guide.url;
@@ -394,6 +411,7 @@
       show("");
       await ask("api/build", {
         url: $("url").value,
+        engine: $("engine").value,
         title: pasted ? $("title").value : "",
         text: pasted ? $("text").value : "",
       });

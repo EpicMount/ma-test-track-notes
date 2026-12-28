@@ -38,6 +38,9 @@ from music_assistant.helpers.plugin_engines import (
     EngineKind,
     EngineSetting,
     create_ai_engine_config_entries,
+    engine_display_name,
+    list_engines,
+    resolve_ai_engine,
     resolve_ai_engine_setting,
 )
 from music_assistant.models.plugin import PluginProvider
@@ -98,6 +101,9 @@ class Job:
 class _Request:
     """What the user asked to make a playlist of."""
 
+    # the AI engine that reads the article, which stays the same for all its parts
+    engine: str
+    engine_name: str
     url: str | None = None
     text: str = ""
     title: str = ""
@@ -210,10 +216,17 @@ class TestTrackNotesProvider(PluginProvider):
     async def _answer_state(self, _values: dict[str, Any]) -> dict[str, Any]:
         """Return the guides, the players and the work under way."""
         user = get_current_user()
+        engine = await self._get_engine()
         return {
             "can_edit": user is not None and has_scope(user, Scope.LIBRARY_WRITE),
             "can_play": user is not None and has_scope(user, Scope.QUEUES_CONTROL),
-            "engine": engine.name if (engine := await self._get_engine()) else None,
+            "engine": engine.uid if engine else None,
+            # the user can only pick what the server lets this user see
+            "engines": [
+                {"id": info["uid"], "name": info["name"]}
+                for info in await list_engines(self.mass, EngineKind.TEXT)
+                if self._can_pick_engine() or (engine and info["uid"] == engine.uid)
+            ],
             "job": asdict(self._job) if self._job else None,
             "players": [
                 {"id": player.player_id, "name": player.state.name}
@@ -229,6 +242,7 @@ class TestTrackNotesProvider(PluginProvider):
                     "title": guide.title,
                     "url": guide.url,
                     "created": guide.created,
+                    "engine_name": guide.engine_name,
                     "total": len(guide.tracks),
                     "found": sum(track.uri is not None for track in guide.tracks),
                 }
@@ -285,17 +299,28 @@ class TestTrackNotesProvider(PluginProvider):
             raise InvalidDataError("Give the address of an article, or paste its text.")
         if text.strip() and not title.strip():
             raise InvalidDataError("Give the playlist a name.")
-        if url and any(guide.url == url for guide in self._store.guides.values()):
-            raise InvalidDataError(
-                "You already have a playlist of this article. Delete it to make it again."
-            )
-        if await self._get_engine() is None:
+        picked = str(values.get("engine") or "")
+        engine = await self._get_engine(picked)
+        if engine is None and picked:
+            raise ActionUnavailable("That AI is no longer available. Pick another one.")
+        if engine is None:
             raise ActionUnavailable(
                 "There is no AI engine yet. Pick one in Music Assistant under Settings > AI."
             )
+        # the same article can be read by several engines, to compare their notes
+        if url and any(
+            guide.url == url and guide.engine in {"", engine.uid}
+            for guide in self._store.guides.values()
+        ):
+            raise InvalidDataError(
+                "You already have notes of this article by this AI. Pick another AI, or delete "
+                "them to make them again."
+            )
         self._job = Job(title=title or url or "Pasted article")
         self._task = self.mass.create_task(
-            self._run(self._job, _Request(url=url, text=text, title=title)),
+            self._run(
+                self._job, _Request(engine.uid, engine_display_name(engine), url, text, title)
+            ),
             task_name="test_track_notes_build",
             eager_start=False,
         )
@@ -370,7 +395,7 @@ class TestTrackNotesProvider(PluginProvider):
             article = await fetch_article(self.mass.http_session, request.url)
         job.title = article.title
         warnings: list[str] = []
-        listed = await self._extract(job, article, warnings)
+        listed = await self._extract(job, article, request.engine, warnings)
         if not listed:
             raise InvalidDataError(
                 "No test tracks were found in this article. If the page looked different than "
@@ -389,6 +414,8 @@ class TestTrackNotesProvider(PluginProvider):
             created=datetime.now(UTC).isoformat(timespec="seconds"),
             tracks=tracks,
             warnings=warnings,
+            engine=request.engine,
+            engine_name=request.engine_name,
         )
         job.stage, job.done, job.total = "playlist", 0, 0
         if any(track.uri for track in tracks):
@@ -398,7 +425,9 @@ class TestTrackNotesProvider(PluginProvider):
         await asyncio.to_thread(self._store.save, guide)
         return guide
 
-    async def _extract(self, job: Job, article: Article, warnings: list[str]) -> list[ArticleTrack]:
+    async def _extract(
+        self, job: Job, article: Article, engine: str, warnings: list[str]
+    ) -> list[ArticleTrack]:
         """Return the songs the AI engine finds in the article."""
         parts = split_article(article)
         job.stage, job.done, job.total = "extracting", 0, len(parts)
@@ -408,7 +437,7 @@ class TestTrackNotesProvider(PluginProvider):
         for number, text in enumerate(parts, start=1):
             prompt = build_prompt(article.title[:200], text, number, len(parts))
             try:
-                found.append(await self._ask(prompt, text))
+                found.append(await self._ask(engine, prompt, text))
             except ActionUnavailable:
                 raise
             except MusicAssistantError as err:
@@ -424,10 +453,10 @@ class TestTrackNotesProvider(PluginProvider):
             )
         return merge_tracks(found)
 
-    async def _ask(self, prompt: str, text: str) -> list[ArticleTrack]:
+    async def _ask(self, uid: str, prompt: str, text: str) -> list[ArticleTrack]:
         """Return the songs in one part of the article, trying a second time when that fails."""
         for attempt in range(2):
-            engine = await self._get_engine()
+            engine = await resolve_ai_engine(self.mass, uid)
             if engine is None:
                 raise ActionUnavailable("The AI engine is no longer available.")
             try:
@@ -490,7 +519,11 @@ class TestTrackNotesProvider(PluginProvider):
 
     async def _create_playlist(self, guide: Guide) -> str:
         """Create the playlist of a guide in Music Assistant and return the id it is kept under."""
-        playlist = await self.mass.music.playlists.create_playlist(guide.title)
+        name = guide.title
+        # a second playlist of an article tells whose notes it goes with
+        if guide.url and any(other.url == guide.url for other in self._store.guides.values()):
+            name = f"{name} ({guide.engine_name.rpartition(' | ')[2]})"
+        playlist = await self.mass.music.playlists.create_playlist(name)
         uris = list(dict.fromkeys(track.uri for track in guide.tracks if track.uri))
         task_id = (await self.mass.music.playlists.add_playlist_tracks(playlist.item_id, uris)).id
         try:
@@ -510,8 +543,20 @@ class TestTrackNotesProvider(PluginProvider):
 
     # helpers
 
-    async def _get_engine(self) -> AIEngine | None:
-        """Return the AI engine of the settings, or the default one."""
+    def _can_pick_engine(self) -> bool:
+        """Return whether the user may see, and so pick, the AI engines of the server."""
+        user = get_current_user()
+        return user is not None and has_scope(user, Scope.CONFIG_CORE_READ)
+
+    async def _get_engine(self, picked: str = "") -> AIEngine | None:
+        """
+        Return the AI engine to use.
+
+        :param picked: The engine the user picked for this article, else the one of the settings,
+            which can be the default engine of Music Assistant.
+        """
+        if picked and self._can_pick_engine():
+            return await resolve_ai_engine(self.mass, picked)
         return await resolve_ai_engine_setting(self.mass, self.config.get_value(CONF_AI_ENGINE))
 
     async def _get_playlist(self, guide: Guide) -> Playlist | None:
