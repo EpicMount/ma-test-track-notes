@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 - 2026-12-28
+
+- See the audio chain of the song that plays: the source and its format, volume levelling,
+  crossfade, the EQ or other DSP with its preset and bands, and what the player is sent. It tells
+  whether the result is bit-perfect, and what changed it when it is not.
+- When volume levelling is turned on but leaves a song as it is, the page tells that too.
+- The volume is shown as a number.
+
 ## 0.2.0 - 2026-12-28
 
 - New design. The note of the song that plays is shown large, in the colour of what it tests, with
