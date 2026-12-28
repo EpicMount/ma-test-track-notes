@@ -23,9 +23,10 @@ from music_assistant_models.dsp import (
     ParametricEQBand,
     ParametricEQFilter,
 )
-from music_assistant_models.enums import MediaType, ProviderTier
+from music_assistant_models.enums import MediaType, ProviderFeature, ProviderTier
 
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.audio_analysis import AudioAnalysisData
 from tests import DOMAIN
 
 ARTICLE = """Bass test tracks
@@ -413,7 +414,17 @@ async def test_audio_chain(plugin: Plugin) -> None:
     async with plugin.session.get(url), asyncio.timeout(10):
         while len((chain := (await plugin.ask(path))[1]["chain"])["steps"]) == 1:  # noqa: ASYNC110
             await asyncio.sleep(0.05)
+        steps = {step["name"]: step for step in chain["steps"]}
+        assert steps["Headroom"]["value"] == "Not known yet"
+        await mass.streams.audio_analysis.set_audio_analysis(
+            "1",
+            plugin.service.instance_id,
+            "loudness_analysis",
+            AudioAnalysisData(true_peak=1.5),
+        )
+        chain = (await plugin.ask(path))[1]["chain"]
     steps = {step["name"]: step for step in chain["steps"]}
+    assert "The song peaks at +1.5 dB" in steps["Headroom"]["lines"]
     assert steps["Source"]["lines"] == ["PCM 16/8"]
     assert steps["DSP"]["value"] == "Warm room"
     assert steps["DSP"]["lines"] == ["Peak 50 Hz, -6 dB, Q 5"]
@@ -552,6 +563,46 @@ async def test_save_to_a_streaming_service(plugin: Plugin) -> None:
     status, answer = await plugin.ask("api/save", {**body, "index": 2})
     assert (status, answer["error"]) == (400, "Fake Service does not have Lost Song.")
     assert (await plugin.ask("api/save", {**body, "service": "builtin"}))[0] == 400
+
+
+async def test_save_to_a_playlist_of_the_user(plugin: Plugin) -> None:
+    """Songs can go to any playlist the user has, also where none can be made."""
+    job = await plugin.build(text=ARTICLE, title="Bass")
+    service = plugin.service.instance_id
+    favorites = await plugin.mass.music.playlists.create_playlist(
+        "Favorites", provider_instance_or_domain=service
+    )
+    [mapping] = favorites.provider_mappings
+    where = f"api/playlists?id={job['guide_id']}&service={service}"
+    offered = [{"id": mapping.item_id, "name": "Favorites"}]
+    assert await plugin.ask(where) == (200, {"playlists": offered})
+
+    body = {"id": job["guide_id"], "service": service, "playlist": mapping.item_id}
+    status, answer = await plugin.ask("api/save", {**body, "index": 1})
+    assert (status, answer["saved"]) == (200, [1])
+    assert plugin.service.playlists == {"list1": ("Favorites", ["2"])}
+    assert (await plugin.ask("api/state"))[1]["save_to"] == [service, mapping.item_id]
+    # the playlist of the notes is another one, and is not offered twice
+    assert (await plugin.ask("api/save", {**body, "playlist": "", "index": 0}))[0] == 200
+    assert plugin.service.playlists["list2"] == ("Bass", ["1"])
+    assert (await plugin.ask(where))[1] == {"playlists": offered}
+    saved = (await plugin.ask(f"api/guide?id={job['guide_id']}"))[1]["saved"]
+    assert {key: value["songs"] for key, value in saved.items()} == {
+        f"{service}/{mapping.item_id}": [1],
+        service: [0],
+    }
+
+    # such as YouTube Music and Apple Music
+    features = plugin.service.supported_features - {ProviderFeature.PLAYLIST_CREATE}
+    with patch.object(type(plugin.service), "supported_features", features):
+        assert not (await plugin.ask("api/state"))[1]["services"][0]["can_create"]
+        assert (await plugin.ask("api/save", {**body, "index": 0}))[0] == 200
+        assert (await plugin.ask("api/save", {**body, "playlist": "", "index": 1}))[0] == 400
+    assert plugin.service.playlists["list1"] == ("Favorites", ["2", "1"])
+
+    del plugin.service.playlists["list1"]
+    status, answer = await plugin.ask("api/save", {**body, "index": 0})
+    assert (status, answer["error"][:13]) == (400, "That playlist")
 
 
 async def test_cover(plugin: Plugin) -> None:

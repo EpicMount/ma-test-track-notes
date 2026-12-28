@@ -179,6 +179,10 @@
   #chain-steps li::before { content: ""; position: absolute; left: 0; top: 6px; width: 12px; height: 12px; border: 2px solid var(--muted); border-radius: 50%; background: var(--panel); z-index: 1; }
   #chain-steps li:not(:last-child)::after { content: ""; position: absolute; left: 7px; top: 14px; bottom: -8px; width: 2px; background: var(--line); }
   #chain-steps li.changes::before { background: var(--mids); border-color: var(--mids); }
+  #chain-steps li.warning::before { background: var(--bass); border-color: var(--bass); }
+  #save-to select { flex: 0 1 auto; width: auto; max-width: min(320px, 100%); }
+  #save-to #service { max-width: 180px; }
+  #save-to p { flex-basis: 100%; }
   #chain-steps .head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; }
   #chain-steps .head span { font-weight: 600; }
   #chain-steps small { display: block; font-size: .875rem; }
@@ -298,13 +302,18 @@
 
     <div class="row actions">
       <button id="play" type="button" class="button"><svg aria-hidden="true"><use href="#i-play"/></svg>Play all</button>
-      <button id="save-all" type="button" class="button quiet"></button>
-      <select id="service" aria-label="Streaming service" style="width:auto"></select>
-      <a id="service-link" class="button quiet" target="_blank" rel="noopener noreferrer"></a>
       <button id="open" type="button" class="button quiet" hidden>Open playlist</button>
       <span class="grow"></span>
       <button id="update" type="button" class="button quiet">Look for songs again</button>
       <button id="delete" type="button" class="button quiet">Delete</button>
+    </div>
+    <div id="save-to" class="row actions" hidden>
+      <span>Save songs to</span>
+      <select id="service" aria-label="Streaming service"></select>
+      <select id="playlist" aria-label="Playlist"></select>
+      <button id="save-all" type="button" class="button quiet">Save all</button>
+      <a id="service-link" class="button quiet" target="_blank" rel="noopener noreferrer"></a>
+      <p id="save-hint" class="muted" hidden></p>
     </div>
     <div id="outdated" class="message notice" hidden>
       <p>Some songs here were picked before only lossless copies counted. Look for songs again to replace them and add covers.</p>
@@ -320,7 +329,7 @@
   <div class="row"><h2 class="grow">Audio chain</h2><button id="chain-close" type="button" class="icon" aria-label="Close" title="Close"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div>
   <p id="chain-summary"></p>
   <ol id="chain-steps"></ol>
-  <p class="muted">As Music Assistant reports it. What the player does itself, its volume included, is not part of this.</p>
+  <p class="muted">As Music Assistant reports it. What the player does itself, its volume included, is not part of this. The headroom is an estimate that counts every boost in full.</p>
 </section>
 
 <footer id="dock" aria-label="Player" hidden>
@@ -367,6 +376,9 @@
   let playerTimer = 0;
   let messageTimer = 0;
   let chainShown = "";
+  // those of the user at the chosen service
+  let playlists = [];
+  let playlistsLoaded = false;
 
   async function ask(path, body) {
     const options = body && {
@@ -499,7 +511,8 @@
         $("job-progress").removeAttribute("value");
       }
     }
-    for (const id of ["update", "save-all", "delete"]) $(id).disabled = busy;
+    for (const id of ["update", "delete"]) $(id).disabled = busy;
+    $("save-all").disabled = busy || !canSave();
     return busy;
   }
 
@@ -633,10 +646,12 @@
     $("play").hidden = !state.can_play || !found;
     $("update").hidden = $("delete").hidden = !state.can_edit;
     $("open").hidden = !(ma?.openItem && guide.playlist_uri);
-    const picked = $("service").value;
+    const picked = $("service").value || state.save_to?.[0];
     $("service").replaceChildren(...state.services.map(({ id: value, name }) => new Option(name, value)));
     if (state.services.some(({ id: value }) => value === picked)) $("service").value = picked;
-    $("service").hidden = state.services.length < 2 || !state.can_edit;
+    $("save-to").hidden = !state.services.length || !state.can_edit;
+    renderPlaylists($("playlist").value);
+    loadPlaylists();
     renderSaved();
     renderAreas();
     if (!stay) {
@@ -647,19 +662,52 @@
   });
 
   const service = () => state.services.find(({ id }) => id === $("service").value);
-  const isSaved = (index) => Boolean(guide.saved[service()?.id]?.songs.includes(index));
+  // the playlist that is chosen: one of the user, or the one that is made for these notes
+  const target = () => ($("playlist").value ? `${$("service").value}/${$("playlist").value}` : $("service").value);
+  const canSave = () => Boolean(service() && state.can_edit && playlistsLoaded && (service().can_create || $("playlist").value));
+  const isSaved = (index) => Boolean(guide.saved[target()]?.songs.includes(index));
+  const playlistName = () => playlists.find(({ id }) => id === $("playlist").value)?.name ?? guide.title;
+
+  function renderPlaylists(picked) {
+    const { can_create: canCreate, id, name } = service() ?? {};
+    const options = playlists.map((playlist) => new Option(playlist.name, playlist.id));
+    if (canCreate) options.unshift(new Option(guide.saved[id]?.songs.length ? guide.title : `New: ${guide.title}`, ""));
+    // kept while the playlists are being loaded
+    else if (!options.length) options.push(new Option("No playlist yet", ""));
+    $("playlist").replaceChildren(...options);
+    if (playlists.some((playlist) => playlist.id === picked)) $("playlist").value = picked;
+    $("save-hint").hidden = canCreate || !playlistsLoaded || Boolean(playlists.length) || !name;
+    $("save-hint").textContent = `Music Assistant can not make playlists at ${name}. Make one there, and it shows here once Music Assistant has synced your library.`;
+  }
+
+  const loadPlaylists = () => attempt(async () => {
+    const wanted = service();
+    const shown = guide;
+    if (!wanted || !state.can_edit) return;
+    const picked = $("playlist").value || (wanted.id === state.save_to?.[0] ? state.save_to[1] : "");
+    // no saving until the playlist that was picked can be shown
+    playlistsLoaded = false;
+    const current = () => guide === shown && service()?.id === wanted.id;
+    try {
+      const found = await ask(`api/playlists?id=${encodeURIComponent(shown.guide_id)}&service=${encodeURIComponent(wanted.id)}`);
+      if (current()) playlists = found.playlists;
+    } finally {
+      if (current()) {
+        playlistsLoaded = true;
+        renderPlaylists($("playlist").value || picked);
+        renderSaved();
+      }
+    }
+  });
 
   // everything that shows what was saved to the chosen service
   function renderSaved() {
-    const target = service();
-    const usable = Boolean(target && state.can_edit);
-    $("save-all").hidden = !usable;
-    $("save-all").textContent = usable ? `Save all to ${target.name}` : "";
-    const url = guide.saved[target?.id]?.url;
+    $("save-all").disabled = !canSave() || isBusy(state.job);
+    const url = guide.saved[target()]?.url;
     $("service-link").hidden = !url;
     if (url) {
       $("service-link").href = url;
-      $("service-link").textContent = `Open in ${target.name}`;
+      $("service-link").textContent = `Open in ${service().name}`;
     }
     $("tracks").replaceChildren(...guide.tracks.map(renderTrack));
     renderStageSave();
@@ -689,10 +737,10 @@
     what.append(note);
     if (track.impression) what.append(element("p", track.impression, "mine"));
     row.append(song, what);
-    if (service() && state.can_edit) {
+    if (canSave()) {
       const name = service().name;
       const saved = isSaved(index);
-      const button = iconButton(saved ? "check" : "add", saved ? `Saved to ${name}` : `Save to ${name}`, () => save(index, button));
+      const button = iconButton(saved ? "check" : "add", `${saved ? "Saved" : "Save"} to ${playlistName()} at ${name}`, () => save(index, button));
       button.classList.add("save");
       button.classList.toggle("saved", saved);
       button.disabled = saved;
@@ -723,14 +771,16 @@
   }
 
   const save = (index, button) => attempt(async () => {
-    const target = service();
     const shown = guide;
+    const [key, name] = [target(), playlistName()];
+    const body = { id: shown.guide_id, index, service: service().id, playlist: $("playlist").value };
     button.disabled = true;
     try {
-      const { saved, url } = await ask("api/save", { id: shown.guide_id, index, service: target.id });
-      shown.saved[target.id] = { songs: saved, url };
+      const { saved, url } = await ask("api/save", body);
+      shown.saved[key] = { songs: saved, url };
+      state.save_to = [body.service, body.playlist];
       if (guide === shown) renderSaved();
-      show(`${shown.tracks[index].title} is in your ${target.name} playlist.`, false);
+      show(`${shown.tracks[index].title} is in your playlist "${name}".`, false);
     } finally {
       button.disabled = false;
       renderStageSave();
@@ -741,12 +791,12 @@
 
   function renderStageSave() {
     const button = $("stage-save");
-    const target = service();
-    button.hidden = !target || !state.can_edit || current === null;
+    button.hidden = !canSave() || current === null;
     if (button.hidden) return;
     const saved = isSaved(current);
     button.disabled = saved;
-    button.textContent = saved ? `Saved to ${target.name}` : `Save to ${target.name}`;
+    button.textContent = `${saved ? "Saved" : "Save"} to ${service().name}`;
+    button.title = `Playlist: ${playlistName()}`;
     setIcon(button, saved ? "check" : "add");
   }
 
@@ -807,7 +857,7 @@
   // the audio chain: in short below the title, and in full in a panel
   function renderChain(chain) {
     const verdict = { true: "bit-perfect", false: "changed" }[chain?.bit_perfect];
-    const text = chain ? [now.quality, verdict].filter(Boolean).join(", ") || "Audio chain" : "";
+    const text = chain ? [now.quality, verdict, chain.may_clip && "may clip"].filter(Boolean).join(", ") || "Audio chain" : "";
     for (const id of ["chain-toggle", "stage-quality"]) {
       $(id).textContent = text;
       $(id).hidden = !text;
@@ -819,7 +869,7 @@
     chainShown = shown;
     $("chain-summary").textContent = chain?.summary ?? "";
     $("chain-steps").replaceChildren(...(chain?.steps ?? []).map((step) => {
-      const item = element("li", "", step.changes ? "changes" : "");
+      const item = element("li", "", step.warning ? "warning" : step.changes ? "changes" : "");
       const head = element("div", "", "head");
       head.append(element("strong", step.name), element("span", step.value));
       item.append(head, ...step.lines.map((line) => element("small", line, "muted")));
@@ -946,8 +996,15 @@
     renderPlayer();
     follow();
   };
-  $("service").onchange = renderSaved;
-  $("save-all").onclick = () => start("api/save", { id: guide.guide_id, service: service().id });
+  $("service").onchange = () => {
+    playlists = [];
+    playlistsLoaded = false;
+    renderPlaylists("");
+    renderSaved();
+    loadPlaylists();
+  };
+  $("playlist").onchange = renderSaved;
+  $("save-all").onclick = () => start("api/save", { id: guide.guide_id, service: service().id, playlist: $("playlist").value });
   $("update").onclick = () => start("api/update", { id: guide.guide_id });
   $("stage-save").onclick = () => save(current, $("stage-save"));
   $("stage-impression").onclick = () => {

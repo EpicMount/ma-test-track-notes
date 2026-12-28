@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0 - 2026-12-28
+
+- Choose the playlist that songs are saved to: any playlist of yours at a connected streaming
+  service, or a new one named after the article.
+- Services where Music Assistant can add songs but not make a playlist, such as YouTube Music and
+  Apple Music, can be saved to as well.
+- The audio chain estimates the headroom: how close the peaks of the song come to clipping after
+  volume levelling, EQ and other DSP. It warns when the song may clip.
+
 ## 0.3.0 - 2026-12-28
 
 - See the audio chain of the song that plays: the source and its format, volume levelling,

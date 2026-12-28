@@ -131,17 +131,44 @@ class MusicLibrary:
             await self.mass.music.remove_item_from_library(MediaType.PLAYLIST, playlist.item_id)
 
     def get_services(self) -> list[MusicProvider]:
-        """Return the streaming services of the user that can keep a playlist."""
+        """Return the streaming services of the user that can add songs to a playlist."""
         return [
             provider
             for provider in self.mass.music.providers
             if provider.available
             and provider.is_streaming_provider
             and ProviderFeature.PLAYLIST_TRACKS_EDIT in provider.supported_features
-            and not provider.supported_features.isdisjoint(
-                {ProviderFeature.PLAYLIST_CREATE, ProviderFeature.PLAYLIST_CREATE_TRACKS}
-            )
         ]
+
+    @staticmethod
+    def can_create(service: MusicProvider) -> bool:
+        """
+        Return whether Music Assistant can make a new playlist at a streaming service.
+
+        :param service: The service.
+        """
+        return not service.supported_features.isdisjoint(
+            {ProviderFeature.PLAYLIST_CREATE, ProviderFeature.PLAYLIST_CREATE_TRACKS}
+        )
+
+    async def get_own_playlists(self, service: str) -> dict[str, str]:
+        """
+        Return the names of the playlists the user can add songs to, by their id at the service.
+
+        :param service: The instance id of the service.
+        """
+        playlists = await self.mass.music.playlists.library_items(
+            provider=service, order_by="sort_name", summary=False
+        )
+        return {
+            mapping.item_id: playlist.name
+            for playlist in playlists
+            if playlist.is_editable
+            and not playlist.is_dynamic
+            and MediaType.TRACK in playlist.supported_mediatypes
+            for mapping in playlist.provider_mappings
+            if mapping.provider_instance == service
+        }
 
     async def find_at_service(self, song: NotedTrack, service: str) -> str | None:
         """
@@ -160,13 +187,46 @@ class MusicLibrary:
             return None
         return create_uri(MediaType.TRACK, service, found[1].item_id)
 
-    async def save_to_service(self, guide: Guide, service: str, songs: dict[int, str]) -> None:
+    async def save_to_playlist(
+        self, guide: Guide, service: str, playlist_id: str, songs: dict[int, str]
+    ) -> SavedPlaylist:
+        """
+        Add songs to a playlist the user has at a streaming service.
+
+        :param guide: The guide, which keeps what was saved.
+        :param service: The instance id of the service.
+        :param playlist_id: The id of the playlist at the service.
+        :param songs: The address of each song at the service, by its place in the guide.
+        :return: What is saved to the playlist now.
+        """
+        playlist = await self.get_playlist(playlist_id, service)
+        if playlist is None or not await self._exists_at_service(playlist_id, service):
+            raise InvalidDataError("That playlist is not there any more. Choose another one.")
+        if not playlist.is_editable:
+            raise InvalidDataError(f"Songs can not be added to {playlist.name}.")
+        await self._add(playlist, list(songs.values()))
+        saved = guide.saved.setdefault(f"{service}/{playlist_id}", SavedPlaylist(playlist_id))
+        saved.url = next(
+            (
+                mapping.url or ""
+                for mapping in playlist.provider_mappings
+                if mapping.item_id == playlist_id
+            ),
+            "",
+        )
+        saved.songs = sorted({*saved.songs, *songs})
+        return saved
+
+    async def save_to_service(
+        self, guide: Guide, service: str, songs: dict[int, str]
+    ) -> SavedPlaylist:
         """
         Add songs to the playlist of a guide at a streaming service, which is made when needed.
 
         :param guide: The guide, which keeps what was saved.
         :param service: The instance id of the service.
         :param songs: The address of each song at the service, by its place in the guide.
+        :return: What is saved to the playlist now.
         """
         saved = guide.saved.setdefault(service, SavedPlaylist(""))
         playlist = await self.get_playlist(saved.playlist_id, service)
@@ -186,6 +246,7 @@ class MusicLibrary:
             saved.playlist_id, saved.url, saved.songs = mapping.item_id, mapping.url or "", []
         await self._add(playlist, list(songs.values()))
         saved.songs = sorted({*saved.songs, *songs})
+        return saved
 
     async def _exists_at_service(self, playlist_id: str, service: str) -> bool:
         """Return whether a playlist still exists, as the library is late to notice when not."""

@@ -73,7 +73,8 @@ class Guide:
     # the AI engine that wrote the notes, by id and by name; version 0.1.0 did not keep it
     engine: str = ""
     engine_name: str = ""
-    # the playlists at streaming services, by the instance id of the service in Music Assistant
+    # the playlists at streaming services: the one made for the guide by the instance id of the
+    # service in Music Assistant, and others of the user as "instance id/playlist id"
     saved: dict[str, SavedPlaylist] = field(default_factory=dict)
 
     @classmethod

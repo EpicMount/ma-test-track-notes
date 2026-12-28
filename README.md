@@ -19,8 +19,11 @@ the songs in your own music sources and makes the playlist.
 - **The audio chain** from the source to the player, as Music Assistant reports it: the format,
   volume levelling, crossfade, EQ and other DSP, and whether the result is bit-perfect. The plugin
   only shows it, and changes nothing about the sound.
-- **Save to your streaming service.** Add the song that plays, or all of them, to a playlist at
-  Tidal, Qobuz or another service, to listen outside of Music Assistant.
+- **Headroom.** The chain estimates how close the peaks of the song come to clipping after volume
+  levelling and EQ, and warns when it may clip.
+- **Save to your streaming service.** Add the song that plays, or all of them, to a playlist of
+  your choice at Tidal, Qobuz, Apple Music, YouTube Music or another service, to listen outside of
+  Music Assistant.
 - **Your own notes** on how each song sounded.
 - **What to listen for** in the menu of any track shows its note anywhere in the app.
 
@@ -122,8 +125,19 @@ it and paste it. That works for articles from other sites too.
 added a music source. It replaces the playlist and keeps the notes, yours included. Use it once for
 articles you made with version 0.1, as that also took lossy copies.
 
-**Save to** a streaming service works with each service that Music Assistant can make playlists
-at. It makes one playlist per article there and adds to it. Deleting an article leaves it alone.
+**Save songs to** works with each connected streaming service where Music Assistant can add songs to
+a playlist. Choose the service and the playlist: a new one, named after the article, or one of your
+own. Your own show once Music Assistant has synced them to its library. At some services, such as
+YouTube Music and Apple Music, it can not make a playlist, so make one there first. Deleting an
+article leaves these playlists alone. A song is looked for at the service you save to, and saved
+there in whatever quality it has.
+
+![Songs are saved to a playlist of your choice](docs/images/save.png)
+
+**Headroom** in the audio chain is an estimate, not a meter. It adds what levelling, EQ and other
+DSP can do at most to the peak Music Assistant measured in the song, so it is not known until the
+song was measured. It says nothing about clipping in the player itself, or about distortion that is
+part of the recording.
 
 The keys space, N, P and the left and right arrows play or pause, skip, and seek by 10 seconds.
 
@@ -159,6 +173,8 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run cod
 | `extract.py` | The prompt for the AI engine, and the check of its answer |
 | `engine.py` | Asks the AI engine, and keeps to the waits it asks for |
 | `matching.py` | Picks the right version of a song from the search results |
+| `chain.py` | Tells what happens to the audio on its way to the player |
+| `headroom.py` | Estimates how close a song comes to clipping |
 | `library.py` | Finds the songs, and makes the playlists here and at streaming services |
 | `playback.py` | Controls the player and tells what it plays |
 | `store.py` | Keeps the notes on disk |

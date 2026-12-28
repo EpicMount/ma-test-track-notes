@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     from .store import NotedTrack
 
 QUEUE_ACTIONS: Final = frozenset({"play_pause", "next", "previous", "seek", "repeat"})
+# who measures peaks, best first
+PEAK_SOURCES: Final = ("loudness_analysis", "sonic_analysis")
 VOLUME_ACTIONS: Final = frozenset({"volume", "mute"})
 
 
@@ -42,6 +44,8 @@ class Playback:
         :param mass: The Music Assistant instance.
         """
         self.mass = mass
+        # of the song that was asked for last
+        self._peak: tuple[tuple[str, str], float] | None = None
 
     def get_players(self) -> list[PlayerState]:
         """Return the players the current user may play on, by name."""
@@ -125,6 +129,7 @@ class Playback:
                 details.queue_id or player_id, CONF_VOLUME_NORMALIZATION, CONF_VALUE_ENABLED
             )
             != CONF_VALUE_DISABLED,
+            peak=await self._get_peak(details),
             presets={
                 preset.preset_id: preset.name
                 for preset in await self.mass.config.get_dsp_presets()
@@ -132,6 +137,19 @@ class Playback:
             },
             get_name=get_name,
         )
+
+    async def _get_peak(self, details: StreamDetails) -> float | None:
+        """Return the true peak of a song in dB, None when the server has not measured it."""
+        key = (details.provider, details.item_id)
+        if self._peak is None or self._peak[0] != key:
+            analysis = await self.mass.streams.audio_analysis.get_audio_analysis(
+                details.item_id, details.provider, details.media_type, PEAK_SOURCES
+            )
+            if analysis is None or analysis.true_peak is None:
+                return None
+            # the page asks every few seconds
+            self._peak = (key, analysis.true_peak)
+        return self._peak[1]
 
     async def control(self, player_id: str, action: str, value: object) -> None:
         """

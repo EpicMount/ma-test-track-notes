@@ -36,7 +36,11 @@ EQ = ParametricEQFilter(
 
 
 def _describe(
-    chain: AudioProcessingChain | None = None, *, levelling: bool = False, **output: Any
+    chain: AudioProcessingChain | None = None,
+    *,
+    levelling: bool = False,
+    peak: float = -3,
+    **output: Any,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Return the chain and its steps by name, with the given end at the player."""
     if output:
@@ -51,6 +55,7 @@ def _describe(
         "speaker",
         source="Tidal",
         levelling=levelling,
+        peak=peak,
         presets={"p1": "Warm"},
         get_name=str.title,
     )
@@ -62,7 +67,8 @@ def test_bit_perfect() -> None:
     dsp = AudioDSPDetails(state=DSPState.DISABLED)
     result, steps = _describe(dsp=dsp, fidelity=AudioFidelity(bit_perfect=True))
     assert (result["bit_perfect"], result["summary"]) == (True, "Bit-perfect")
-    assert list(steps) == ["Source", "Volume levelling", "Crossfade", "DSP", "Player"]
+    assert list(steps) == ["Source", "Volume levelling", "Crossfade", "DSP", "Headroom", "Player"]
+    assert steps["Headroom"]["value"] == "3.0 dB or more"
     assert (steps["Source"]["value"], steps["Source"]["lines"]) == ("Tidal", ["FLAC 24/96"])
     assert (steps["Player"]["value"], steps["Player"]["lines"]) == ("Speaker", ["FLAC 24/96"])
     assert not any(step["changes"] for step in result["steps"])
@@ -81,6 +87,21 @@ def test_equalizer() -> None:
     ]
     dsp.filters.append(GainFilter(enabled=True, gain=2))
     assert _describe(dsp=dsp)[0]["summary"] == "Changed by DSP"
+
+
+def test_headroom() -> None:
+    """A song that may clip is told, and where that comes from."""
+    dsp = AudioDSPDetails(state=DSPState.ENABLED, output_gain=4)
+    result, steps = _describe(dsp=dsp)
+    assert result["may_clip"]
+    assert (steps["Headroom"]["value"], steps["Headroom"]["warning"]) == ("May clip", True)
+    assert steps["Headroom"]["lines"] == [
+        "The song peaks at -3.0 dB",
+        "Up to +1.0 dB after levelling and DSP",
+    ]
+    off = AudioDSPDetails(state=DSPState.DISABLED)
+    steps = _describe(dsp=off, peak=0.4)[1]
+    assert "The recording itself goes over full scale" in steps["Headroom"]["lines"]
 
 
 def test_everything_else() -> None:
