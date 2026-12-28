@@ -351,7 +351,7 @@ class TestTrackNotesProvider(PluginProvider):
     async def _answer_player(self, values: dict[str, Any]) -> dict[str, Any]:
         """Return the state of a player, and which song of which guide it plays."""
         player_id = str(values.get("player_id") or "")
-        result = self._playback.describe(player_id)
+        result = await self._playback.describe(player_id)
         result |= {"guide_id": None, "index": None}
         if (track := self._playback.get_track(player_id)) is None:
             return result

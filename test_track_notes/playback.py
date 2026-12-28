@@ -8,6 +8,13 @@ from music_assistant_models.enums import PlaybackState, PlayerFeature, QueueOpti
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import Track
 
+from music_assistant.constants import (
+    CONF_VALUE_DISABLED,
+    CONF_VALUE_ENABLED,
+    CONF_VOLUME_NORMALIZATION,
+)
+
+from .chain import describe_chain
 from .matching import is_lossless, quality_label
 
 if TYPE_CHECKING:
@@ -15,6 +22,7 @@ if TYPE_CHECKING:
 
     from music_assistant_models.player import Player as PlayerState
     from music_assistant_models.player_queue import PlayerQueue
+    from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.mass import MusicAssistant
 
@@ -68,7 +76,7 @@ class Playback:
         item = queue.current_item.media_item
         return item if isinstance(item, Track) else None
 
-    def describe(self, player_id: str) -> dict[str, Any]:
+    async def describe(self, player_id: str) -> dict[str, Any]:
         """
         Return the state of a player, as the page shows it.
 
@@ -94,7 +102,36 @@ class Playback:
             # what the music source really delivers, which can be less than it promised
             "quality": quality_label(audio) if audio else "",
             "lossless": is_lossless(audio) if audio and quality_label(audio) else None,
+            "chain": await self._describe_chain(player_id, item.streamdetails if item else None),
         }
+
+    async def _describe_chain(
+        self, player_id: str, details: StreamDetails | None
+    ) -> dict[str, Any] | None:
+        """Return what happens to the audio on its way to a player, None when nothing plays."""
+        if details is None:
+            return None
+        provider = self.mass.get_provider(details.provider)
+
+        def get_name(output_id: str) -> str:
+            player = self.mass.players.get_player(output_id)
+            return player.state.name if player else output_id
+
+        return describe_chain(
+            details,
+            player_id,
+            source=provider.name if provider else details.provider,
+            levelling=self.mass.config.get_effective_player_queue_config_value(
+                details.queue_id or player_id, CONF_VOLUME_NORMALIZATION, CONF_VALUE_ENABLED
+            )
+            != CONF_VALUE_DISABLED,
+            presets={
+                preset.preset_id: preset.name
+                for preset in await self.mass.config.get_dsp_presets()
+                if preset.preset_id
+            },
+            get_name=get_name,
+        )
 
     async def control(self, player_id: str, action: str, value: object) -> None:
         """

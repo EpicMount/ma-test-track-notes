@@ -17,6 +17,12 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from music_assistant_models.auth import User, UserRole
+from music_assistant_models.dsp import (
+    DSPConfig,
+    DSPConfigPreset,
+    ParametricEQBand,
+    ParametricEQFilter,
+)
 from music_assistant_models.enums import MediaType, ProviderTier
 
 from music_assistant.mass import MusicAssistant
@@ -376,6 +382,43 @@ async def _add_players(plugin: Plugin) -> str:
         while not (players := (await plugin.ask("api/state"))[1]["players"]):  # noqa: ASYNC110
             await asyncio.sleep(0.05)
     return str(players[0]["id"])
+
+
+async def test_audio_chain(plugin: Plugin) -> None:
+    """The page tells what the server really does to the audio of a song."""
+    job = await plugin.build(text=ARTICLE, title="Bass")
+    player_id = await _add_players(plugin)
+    mass = plugin.mass
+    band = ParametricEQBand(frequency=50, q=5, gain=-6)
+    dsp = DSPConfig(enabled=True, filters=[ParametricEQFilter(enabled=True, bands=[band])])
+    preset = await mass.config.save_dsp_presets(DSPConfigPreset(name="Warm room", config=dsp))
+    dsp.preset_id = preset.preset_id
+    await mass.config.save_dsp_config(player_id, dsp)
+
+    path = f"api/player?player_id={player_id}"
+    assert (await plugin.ask(path))[1]["chain"] is None
+    body = {"id": job["guide_id"], "index": 0, "player_id": player_id}
+    assert (await plugin.ask("api/play", body))[0] == 200
+    # the demo player fetches no audio, and the server knows the chain once a player does
+    queue = mass.player_queues.get(player_id)
+    player = mass.players.get_player(player_id)
+    assert queue
+    assert player
+    assert player.own_protocol
+    item = queue.current_item
+    assert item
+    media = await mass.player_queues.player_media_from_queue_item(item)
+    url = await mass.streams.resolve_stream_url(player.own_protocol.protocol_id, media)
+    # not read, as an ffmpeg older than the server asks for sends nothing
+    async with plugin.session.get(url), asyncio.timeout(10):
+        while len((chain := (await plugin.ask(path))[1]["chain"])["steps"]) == 1:  # noqa: ASYNC110
+            await asyncio.sleep(0.05)
+    steps = {step["name"]: step for step in chain["steps"]}
+    assert steps["Source"]["lines"] == ["PCM 16/8"]
+    assert steps["DSP"]["value"] == "Warm room"
+    assert steps["DSP"]["lines"] == ["Peak 50 Hz, -6 dB, Q 5"]
+    assert chain["bit_perfect"] is False
+    assert "EQ" in chain["summary"]
 
 
 async def test_play_and_control(plugin: Plugin) -> None:

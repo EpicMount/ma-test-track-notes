@@ -16,10 +16,15 @@ the songs in your own music sources and makes the playlist.
   seat, in the colour of what to listen for: bass, mids, treble, soundstage or dynamics.
 - **Transport controls** for the player you choose: play, pause, skip, seek, repeat and volume. The
   times in a note are buttons that play the song from there.
+- **The audio chain** from the source to the player, as Music Assistant reports it: the format,
+  volume levelling, crossfade, EQ and other DSP, and whether the result is bit-perfect. The plugin
+  only shows it, and changes nothing about the sound.
 - **Save to your streaming service.** Add the song that plays, or all of them, to a playlist at
   Tidal, Qobuz or another service, to listen outside of Music Assistant.
 - **Your own notes** on how each song sounded.
 - **What to listen for** in the menu of any track shows its note anywhere in the app.
+
+![The audio chain of a song, from the source through volume levelling and an EQ to the player](docs/images/chain.png)
 
 <p>
   <img src="docs/images/start.png" alt="The start page, with the form for an article and the list of articles" width="68%">
@@ -71,8 +76,8 @@ to three minutes for each part of an article, so a slow computer may run out of 
 ### From the community catalog
 
 This is the way for the Music Assistant app (add-on) in Home Assistant, which can not be given
-extra folders. It works for every other kind of server too. It needs the plugin to be listed in
-the [community catalog](https://github.com/music-assistant/community-catalog), which it is not yet.
+extra folders. It works for every other kind of server too. The plugin is listed in the
+[community catalog](https://github.com/music-assistant/community-catalog).
 
 1. In Music Assistant, open the **Marketplace** as an administrator and enable the community
    catalog.

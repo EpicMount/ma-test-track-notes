@@ -165,6 +165,23 @@
   #toggle svg { width: 28px; height: 28px; }
   #repeat[aria-pressed="true"] { color: var(--on-accent); background: var(--accent); }
   #dock .line { display: flex; align-items: center; gap: 10px; font-size: .85rem; font-variant-numeric: tabular-nums; }
+  #volume-number { flex: none; width: 3ch; text-align: right; font-variant-numeric: tabular-nums; }
+  #chain-toggle { display: block; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: .9rem; text-align: left; }
+  #stage-quality { color: var(--ink); text-align: left; }
+  /* the way of the audio, from the source at the top to the player at the bottom */
+  #chain {
+    position: fixed; left: 24px; bottom: 116px; z-index: 2; width: min(400px, calc(100vw - 32px));
+    max-height: calc(100vh - 150px); overflow: auto; padding: 14px 18px 16px; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 6px 24px rgb(10 14 40 / .28);
+  }
+  #chain-summary { margin-bottom: 14px; font-weight: 600; }
+  #chain-steps li { position: relative; padding: 0 0 16px 26px; }
+  #chain-steps li::before { content: ""; position: absolute; left: 0; top: 6px; width: 12px; height: 12px; border: 2px solid var(--muted); border-radius: 50%; background: var(--panel); z-index: 1; }
+  #chain-steps li:not(:last-child)::after { content: ""; position: absolute; left: 7px; top: 14px; bottom: -8px; width: 2px; background: var(--line); }
+  #chain-steps li.changes::before { background: var(--mids); border-color: var(--mids); }
+  #chain-steps .head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; }
+  #chain-steps .head span { font-weight: 600; }
+  #chain-steps small { display: block; font-size: .875rem; }
   #dock .side { min-width: 0; display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
   #dock select { flex: 1 1 0; width: auto; min-width: 0; min-height: 40px; padding: 6px 10px; }
   #dock .side input { flex: 0 1 120px; min-width: 70px; }
@@ -186,9 +203,12 @@
     #dock { grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 8px 14px calc(8px + env(safe-area-inset-bottom)); }
     #dock .side { justify-content: space-between; }
     #dock .side input { flex: 1 1 0; }
-    #dock .what span { display: none; }
+    #dock .what { display: flex; gap: 12px; align-items: baseline; }
+    #dock .what strong { flex: 1; }
+    #chain-toggle { flex: 0 1 auto; max-width: 55%; }
     body.docked { padding-bottom: 236px; }
     body.docked #messages { bottom: 190px; }
+    #chain { left: 16px; bottom: 184px; max-height: calc(100vh - 210px); }
   }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
@@ -266,7 +286,7 @@
         <div class="icon-line">
           <button id="stage-save" type="button" class="button"></button>
           <button id="stage-impression" type="button" class="button quiet" aria-expanded="false">Write how it sounded</button>
-          <span id="stage-quality"></span>
+          <button id="stage-quality" type="button" class="link" aria-controls="chain"></button>
         </div>
         <form id="impression-form" hidden>
           <label for="impression">How it sounded on this system</label>
@@ -296,8 +316,15 @@
   </section>
 </main>
 
+<section id="chain" aria-label="Audio chain" hidden>
+  <div class="row"><h2 class="grow">Audio chain</h2><button id="chain-close" type="button" class="icon" aria-label="Close" title="Close"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div>
+  <p id="chain-summary"></p>
+  <ol id="chain-steps"></ol>
+  <p class="muted">As Music Assistant reports it. What the player does itself, its volume included, is not part of this.</p>
+</section>
+
 <footer id="dock" aria-label="Player" hidden>
-  <div class="what"><strong id="dock-title"></strong><span id="dock-info" class="muted"></span></div>
+  <div class="what"><strong id="dock-title"></strong><button id="chain-toggle" type="button" class="link" aria-expanded="false" aria-controls="chain" hidden></button></div>
   <div class="middle">
     <div class="buttons">
       <button id="repeat" type="button" class="icon" aria-pressed="false" aria-label="Repeat this song" title="Repeat this song"><svg aria-hidden="true"><use href="#i-repeat"/></svg></button>
@@ -316,6 +343,7 @@
     <select id="player" aria-label="Player"></select>
     <button id="mute" type="button" class="icon" aria-label="Mute"><svg aria-hidden="true"><use href="#i-volume"/></svg></button>
     <input id="volume" type="range" min="0" max="100" value="0" aria-label="Volume">
+    <output id="volume-number" for="volume"></output>
   </div>
 </footer>
 <script>
@@ -338,6 +366,7 @@
   let jobTimer = 0;
   let playerTimer = 0;
   let messageTimer = 0;
+  let chainShown = "";
 
   async function ask(path, body) {
     const options = body && {
@@ -751,7 +780,7 @@
   function renderPlayer() {
     const active = Boolean(now?.active);
     $("dock-title").textContent = active ? now.name : player ? "Nothing playing" : "Choose a player to start";
-    $("dock-info").textContent = active ? now.quality : "";
+    renderChain(active ? now.chain : null);
     setIcon($("toggle"), now?.playing ? "pause" : "play");
     $("toggle").setAttribute("aria-label", now?.playing ? "Pause" : "Play");
     // with nothing in the queue, play starts the article on screen
@@ -765,13 +794,42 @@
     $("volume").hidden = !volume || !now.can_volume;
     $("mute").hidden = !volume || !now.can_mute;
     if (now && Date.now() > volumeHeld) $("volume").value = now.volume ?? 0;
+    $("volume-number").hidden = $("volume").hidden;
+    $("volume-number").textContent = $("volume").value;
     setIcon($("mute"), now?.muted ? "muted" : "volume");
     $("mute").setAttribute("aria-label", now?.muted ? "Unmute" : "Mute");
     const lossy = active && now.lossless === false && current !== null;
-    $("stage-quality").textContent = active && now.quality ? `Playing in ${now.quality}` : "";
     $("stage-alarm").hidden = !lossy;
     $("stage-alarm").textContent = lossy ? `Your music source is sending this song in a lossy format (${now.quality}). Check the audio quality in the settings of that source.` : "";
     tick();
+  }
+
+  // the audio chain: in short below the title, and in full in a panel
+  function renderChain(chain) {
+    const verdict = { true: "bit-perfect", false: "changed" }[chain?.bit_perfect];
+    const text = chain ? [now.quality, verdict].filter(Boolean).join(", ") || "Audio chain" : "";
+    for (const id of ["chain-toggle", "stage-quality"]) {
+      $(id).textContent = text;
+      $(id).hidden = !text;
+    }
+    for (const id of ["chain-toggle", "stage-quality"]) $(id).title = chain?.summary || "Audio chain";
+    if (!chain) showChain(false);
+    const shown = JSON.stringify(chain);
+    if (shown === chainShown) return;
+    chainShown = shown;
+    $("chain-summary").textContent = chain?.summary ?? "";
+    $("chain-steps").replaceChildren(...(chain?.steps ?? []).map((step) => {
+      const item = element("li", "", step.changes ? "changes" : "");
+      const head = element("div", "", "head");
+      head.append(element("strong", step.name), element("span", step.value));
+      item.append(head, ...step.lines.map((line) => element("small", line, "muted")));
+      return item;
+    }));
+  }
+
+  function showChain(visible) {
+    $("chain").hidden = !visible;
+    for (const id of ["chain-toggle", "stage-quality"]) $(id).setAttribute("aria-expanded", String(visible));
   }
 
   function tick() {
@@ -860,6 +918,8 @@
   $("cancel").onclick = () => attempt(async () => { await ask("api/cancel", {}); await refresh(); });
   $("play").onclick = () => jump(0, 0);
   $("toggle").onclick = toggle;
+  $("chain-toggle").onclick = $("stage-quality").onclick = () => showChain($("chain").hidden);
+  $("chain-close").onclick = () => { showChain(false); $("chain-toggle").focus(); };
   $("previous").onclick = () => control("previous");
   $("next").onclick = () => control("next");
   $("repeat").onclick = () => control("repeat", !now?.repeat);
@@ -875,6 +935,7 @@
   $("volume").oninput = () => {
     // what the player reports lags behind the slider
     volumeHeld = Date.now() + 2500;
+    $("volume-number").textContent = $("volume").value;
     clearTimeout(volumeTimer);
     volumeTimer = setTimeout(() => control("volume", Number($("volume").value)), 150);
   };
@@ -923,6 +984,7 @@
   };
   document.addEventListener("visibilitychange", () => { if (!document.hidden) follow(); });
   document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") showChain(false);
     if (event.ctrlKey || event.metaKey || event.altKey || $("dock").hidden) return;
     if (event.target.closest("input, textarea, select, button, a")) return;
     const elapsed = Number($("seek").value);
