@@ -14,7 +14,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.enums import PlaybackState, ProviderTier
+from music_assistant_models.enums import MediaType, PlaybackState, ProviderTier
 from music_assistant_models.media_items import SearchResults, Track
 
 from music_assistant.mass import MusicAssistant
@@ -157,7 +157,8 @@ async def test_article_becomes_playlist(plugin: Plugin) -> None:
     assert songs[:2] == [("Deep River", "Wait for 2:45."), ("Glass", "Hear the shimmer.")]
     assert [bool(track["uri"]) for track in guide["tracks"]] == [True, True, False]
 
-    tracks = await plugin.mass.music.playlists.tracks(guide["playlist_id"], "library")
+    playlist_id = guide["playlist_uri"].removeprefix("library://playlist/")
+    tracks = await plugin.mass.music.playlists.tracks(playlist_id, "library")
     assert [track.item_id for track in tracks] == ["0_0_0", "0_0_1"]
 
     store = plugin.provider._store  # noqa: SLF001
@@ -184,11 +185,31 @@ async def test_delete_removes_the_playlist(plugin: Plugin) -> None:
         job = await plugin.build(text=ARTICLE, title="Bass test tracks")
         _, guide = await plugin.ask(f"api/guide?id={job['guide_id']}")
         if playlist_gone:
-            await plugin.mass.music.playlists.remove_item_from_library(guide["playlist_id"])
+            playlist_id = guide["playlist_uri"].removeprefix("library://playlist/")
+            await plugin.mass.music.remove_item_from_library(MediaType.PLAYLIST, playlist_id)
+            _, guide = await plugin.ask(f"api/guide?id={job['guide_id']}")
+            assert guide["playlist_uri"] == ""
         assert (await plugin.ask("api/delete", {"id": job["guide_id"]}))[0] == 200
         assert (await plugin.ask("api/state"))[1]["guides"] == []
         names = [item.name for item in await plugin.mass.music.playlists.library_items()]
         assert "Bass test tracks" not in names
+
+
+async def test_delete_spares_other_playlists(plugin: Plugin) -> None:
+    """After the library was rebuilt, the number of the playlist may belong to another one."""
+    playlists = plugin.mass.music.playlists
+    job = await plugin.build(text=ARTICLE, title="Bass test tracks")
+    _, guide = await plugin.ask(f"api/guide?id={job['guide_id']}")
+    number = guide["playlist_uri"].removeprefix("library://playlist/")
+    await plugin.mass.music.remove_item_from_library(MediaType.PLAYLIST, number)
+    other = await playlists.create_playlist("Dinner")
+    await plugin.mass.music.database.execute(
+        "UPDATE playlists SET item_id = :number WHERE item_id = :other",
+        {"number": int(number), "other": int(other.item_id)},
+    )
+    assert (await playlists.get_library_item(number)).name == "Dinner"
+    assert (await plugin.ask("api/delete", {"id": job["guide_id"]}))[0] == 200
+    assert (await playlists.get_library_item(number)).name == "Dinner"
 
 
 async def test_engine_gets_a_second_attempt(plugin: Plugin) -> None:
