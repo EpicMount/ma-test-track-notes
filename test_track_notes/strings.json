@@ -1,0 +1,17 @@
+{
+  "manifest": {
+    "name": "Test Track Notes",
+    "description": "Turn a Headphonesty article about test tracks into a playlist, with notes on what to listen for in each song. Reads the article you give it, sends its text to the AI engine you picked and finds the songs in your own music sources. Not affiliated with Headphonesty."
+  },
+  "menu_actions": {
+    "listening_notes": {
+      "label": "What to listen for"
+    }
+  },
+  "config_actions": {
+    "no_notes": "None of your articles has a note about this track."
+  },
+  "page": {
+    "label": "Test Track Notes"
+  }
+}

@@ -1,0 +1,29 @@
+name: Bug
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: input
+    id: article
+    attributes:
+      label: Address of the article
+  - type: input
+    id: versions
+    attributes:
+      label: Version of the plugin and of Music Assistant
+    validations:
+      required: true
+  - type: input
+    id: engine
+    attributes:
+      label: AI engine, such as Claude through Home Assistant
+  - type: textarea
+    id: log
+    attributes:
+      label: Log of Music Assistant around that time
+      render: text
