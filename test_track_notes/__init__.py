@@ -59,7 +59,7 @@ from .extract import AREAS, ArticleTrack, build_prompt, merge_tracks, parse_repl
 from .library import MusicLibrary
 from .matching import artist_matches, title_matches
 from .playback import QUEUE_ACTIONS, VOLUME_ACTIONS, Playback, is_same
-from .store import Guide, GuideStore, NotedTrack
+from .store import Guide, GuideStore, NotedTrack, SavedPlaylist
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -67,6 +67,7 @@ if TYPE_CHECKING:
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
+    from music_assistant.models.music_provider import MusicProvider
     from music_assistant.models.plugin import AIEngine
 
 CONF_AI_ENGINE: Final = "ai_engine"
@@ -140,6 +141,8 @@ class TestTrackNotesProvider(PluginProvider):
     _now: dict[object, tuple[Guide, int] | None]
     # the player each user picked last, as the page can not keep that itself
     _last_player: dict[str, str]
+    # where each user saved songs last: the service and the playlist, "" for that of the guide
+    _last_playlist: dict[str, tuple[str, str]]
     # held while a guide is changed and written
     _editing: asyncio.Lock
 
@@ -159,6 +162,7 @@ class TestTrackNotesProvider(PluginProvider):
         self._playback = Playback(self.mass)
         self._now = {}
         self._last_player = {}
+        self._last_playlist = {}
         self._editing = asyncio.Lock()
         self._store = GuideStore(Path(self.mass.storage_path) / self.domain)
         await asyncio.to_thread(self._store.load)
@@ -222,6 +226,7 @@ class TestTrackNotesProvider(PluginProvider):
             ("GET", "api/state"): self._answer_state,
             ("GET", "api/guide"): self._answer_guide,
             ("GET", "api/player"): self._answer_player,
+            ("GET", "api/playlists"): self._answer_playlists,
             ("POST", "api/build"): self._answer_build,
             ("POST", "api/cancel"): self._answer_cancel,
             ("POST", "api/play"): self._answer_play,
@@ -265,9 +270,14 @@ class TestTrackNotesProvider(PluginProvider):
             ],
             "player": self._last_player.get(user.user_id, "") if user else "",
             "services": [
-                {"id": service.instance_id, "name": service.name}
+                {
+                    "id": service.instance_id,
+                    "name": service.name,
+                    "can_create": self._library.can_create(service),
+                }
                 for service in self._library.get_services()
             ],
+            "save_to": self._last_playlist.get(user.user_id) if user else None,
             "guides": [
                 {
                     "id": guide.guide_id,
@@ -444,27 +454,46 @@ class TestTrackNotesProvider(PluginProvider):
         await self._playback.play(player_id, songs, start, position)
         return {"playing": len(songs)}
 
+    async def _answer_playlists(self, values: dict[str, Any]) -> dict[str, Any]:
+        """Return the playlists at a streaming service that songs can be saved to."""
+        self._require(Scope.LIBRARY_WRITE)
+        guide = self._get_guide(values)
+        service = self._get_service(values).instance_id
+        # the one made for the guide is offered by itself
+        own = guide.saved[service].playlist_id if service in guide.saved else ""
+        playlists = await self._library.get_own_playlists(service)
+        return {
+            "playlists": [
+                {"id": item_id, "name": name}
+                for item_id, name in playlists.items()
+                if item_id != own
+            ]
+        }
+
     async def _answer_save(self, values: dict[str, Any]) -> dict[str, Any]:
         """Save one song, or all of them, to a playlist at a streaming service."""
         self._require(Scope.LIBRARY_WRITE)
         guide = self._get_guide(values)
-        service = str(values.get("service") or "")
-        names = {item.instance_id: item.name for item in self._library.get_services()}
-        if service not in names:
-            raise InvalidDataError("Choose a streaming service.")
+        service = self._get_service(values)
+        playlist_id = str(values.get("playlist") or "")
+        if not playlist_id and not self._library.can_create(service):
+            raise InvalidDataError(
+                f"Music Assistant can not make playlists at {service.name}. Choose one of yours."
+            )
+        if user := get_current_user():
+            self._last_playlist[user.user_id] = (service.instance_id, playlist_id)
         if values.get("index") is None:
             self._check_idle()
             job = Job(title=guide.title, guide_id=guide.guide_id)
-            return self._start(job, self._save_all(job, guide, service, names[service]))
+            return self._start(job, self._save_all(job, guide, service, playlist_id))
         index = self._get_index(guide, values)
         async with self._editing:
             song = guide.tracks[index]
-            uri = await self._library.find_at_service(song, service)
+            uri = await self._library.find_at_service(song, service.instance_id)
             if uri is None:
-                raise InvalidDataError(f"{names[service]} does not have {song.title}.")
-            await self._library.save_to_service(guide, service, {index: uri})
-            await asyncio.to_thread(self._store.save, guide)
-        return {"saved": guide.saved[service].songs, "url": guide.saved[service].url}
+                raise InvalidDataError(f"{service.name} does not have {song.title}.")
+            saved = await self._save_songs(guide, service, playlist_id, {index: uri})
+        return {"saved": saved.songs, "url": saved.url}
 
     async def _answer_update(self, values: dict[str, Any]) -> dict[str, Any]:
         """Look all songs of a guide up again, for a better copy or one that was missing."""
@@ -572,23 +601,37 @@ class TestTrackNotesProvider(PluginProvider):
         job.message = f"{sum(map(self._is_playable, found))} of {len(found)} songs found."
         return guide
 
-    async def _save_all(self, job: Job, guide: Guide, service: str, name: str) -> Guide:
+    async def _save_songs(
+        self, guide: Guide, service: MusicProvider, playlist_id: str, songs: dict[int, str]
+    ) -> SavedPlaylist:
+        """Save songs to a playlist of the user, or to that of the guide when none is given."""
+        instance = service.instance_id
+        if playlist_id:
+            saved = await self._library.save_to_playlist(guide, instance, playlist_id, songs)
+        else:
+            saved = await self._library.save_to_service(guide, instance, songs)
+        await asyncio.to_thread(self._store.save, guide)
+        return saved
+
+    async def _save_all(
+        self, job: Job, guide: Guide, service: MusicProvider, playlist_id: str
+    ) -> Guide:
         """Save all songs of a guide to a playlist at a streaming service."""
         job.stage, job.total = "matching", len(guide.tracks)
         async with self._editing:
             uris: dict[int, str] = {}
             missing: list[str] = []
             for index, song in enumerate(guide.tracks):
-                if uri := await self._library.find_at_service(song, service):
+                if uri := await self._library.find_at_service(song, service.instance_id):
                     uris[index] = uri
                 else:
                     missing.append(song.title)
                 job.done += 1
             if not uris:
-                raise InvalidDataError(f"{name} has none of these songs.")
+                raise InvalidDataError(f"{service.name} has none of these songs.")
             job.stage, job.done, job.total = "saving", 0, 0
-            await self._library.save_to_service(guide, service, uris)
-            await asyncio.to_thread(self._store.save, guide)
+            await self._save_songs(guide, service, playlist_id, uris)
+        name = service.name
         job.message = f"{len(uris)} of {len(guide.tracks)} songs are in your {name} playlist."
         if missing:
             job.message += f" Not on {name}: {', '.join(missing)}."
@@ -713,6 +756,13 @@ class TestTrackNotesProvider(PluginProvider):
         if guide := self._store.guides.get(str(values.get("id"))):
             return guide
         raise MediaNotFoundError("These notes no longer exist.")
+
+    def _get_service(self, values: dict[str, Any]) -> MusicProvider:
+        """Return the streaming service a request names."""
+        for service in self._library.get_services():
+            if service.instance_id == values.get("service"):
+                return service
+        raise InvalidDataError("Choose a streaming service.")
 
     def _require(self, scope: Scope) -> None:
         """Refuse a user who may not do this; the page itself only needs to read the library."""

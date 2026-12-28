@@ -15,6 +15,7 @@ from music_assistant_models.dsp import (
 )
 from music_assistant_models.enums import CrossfadeMode, VolumeNormalizationMode
 
+from .headroom import estimate
 from .matching import is_lossless, quality_label
 
 if TYPE_CHECKING:
@@ -45,6 +46,7 @@ def describe_chain(  # noqa: PLR0913
     *,
     source: str,
     levelling: bool,
+    peak: float | None,
     presets: Mapping[str, str],
     get_name: Callable[[str], str],
 ) -> dict[str, Any]:
@@ -55,6 +57,7 @@ def describe_chain(  # noqa: PLR0913
     :param player_id: The player to follow the chain to.
     :param source: The name of the music source.
     :param levelling: Whether the player is set to level the volume of songs.
+    :param peak: The true peak of the song in dB, None when it is not measured.
     :param presets: The names of the DSP presets, by id.
     :param get_name: Returns the name of a player.
     """
@@ -63,7 +66,7 @@ def describe_chain(  # noqa: PLR0913
     output = _find_output(chain, player_id)
     # the server fills these in one by one while a song starts
     if chain is None or output is None:
-        return {"steps": steps, "bit_perfect": None, "summary": ""}
+        return {"steps": steps, "bit_perfect": None, "summary": "", "may_clip": False}
     changes: list[str] = []
     if chain.queue_processing is not None:
         changes += _add_level_step(
@@ -71,6 +74,8 @@ def describe_chain(  # noqa: PLR0913
         )
         changes += _add_queue_steps(steps, chain.queue_processing)
     changes += _add_dsp_step(steps, output.dsp, presets)
+    levels = chain.queue_processing.normalization if chain.queue_processing else None
+    may_clip = _add_headroom_step(steps, peak, levels, output.dsp)
     changes += _add_output_step(steps, output, details.audio_format, get_name)
     perfect = output.fidelity.bit_perfect
     if perfect:
@@ -79,7 +84,7 @@ def describe_chain(  # noqa: PLR0913
         summary = f"Changed by {_join(changes)}"
     else:
         summary = "Not bit-perfect" if perfect is False else ""
-    return {"steps": steps, "bit_perfect": perfect, "summary": summary}
+    return {"steps": steps, "bit_perfect": perfect, "summary": summary, "may_clip": may_clip}
 
 
 def _add_level_step(
@@ -195,6 +200,39 @@ def _describe_band(band: ParametricEQBand) -> str:
     kind = band.type.value.replace("_", " ").capitalize()
     gain = f", {band.gain:+g} dB" if band.gain else ""
     return f"{kind} {_frequency(band.frequency)}{gain}, Q {band.q:g}"
+
+
+def _add_headroom_step(
+    steps: list[dict[str, Any]],
+    peak: float | None,
+    levels: AudioNormalizationDetails | None,
+    dsp: AudioDSPDetails,
+) -> bool:
+    """Add how close the song comes to clipping, and return whether it may clip."""
+    name = "Headroom"
+    if peak is None:
+        steps.append(_step(name, "Not known yet", ["Music Assistant has not measured this song"]))
+        return False
+    room = estimate(peak, levels, dsp)
+    level = round(room.level, 1)
+    lines = [f"The song peaks at {peak:+.1f} dB"]
+    if may_clip := level > 0:
+        value = "May clip"
+        if level == round(peak, 1):
+            lines.append("The recording itself goes over full scale")
+    elif room.unknown:
+        value = "Not known"
+    else:
+        value = f"{abs(level):.1f} dB or more"
+    if level != round(peak, 1):
+        lines.append(f"Up to {level:+.1f} dB after levelling and DSP")
+    if room.limited_to is not None:
+        lines.append(f"A limiter holds the peaks at {room.limited_to:g} dB")
+        value = value if may_clip else "Limited"
+    if room.unknown:
+        lines.append(f"Not counted: {_join(room.unknown)}")
+    steps.append({**_step(name, value, lines), "warning": may_clip})
+    return may_clip
 
 
 def _add_output_step(
