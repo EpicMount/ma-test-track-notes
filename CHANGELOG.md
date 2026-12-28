@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 - unreleased
+## 0.2.0 - 2026-12-28
 
 - New design. The note of the song that plays is shown large, in the colour of what it tests, with
   covers and a filter by bass, mids, treble, soundstage and dynamics.
