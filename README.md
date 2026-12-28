@@ -99,6 +99,7 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run cod
 |---|---|
 | `article.py` | Fetches a page, takes its text out and cuts it into parts |
 | `extract.py` | The prompt for the AI engine, and the check of its answer |
+| `engine.py` | Asks the AI engine, and keeps to the waits it asks for |
 | `matching.py` | Picks the right version of a song from the search results |
 | `store.py` | Keeps the notes on disk |
 | `__init__.py` | The plugin: the work from article to playlist, and the API of the page |

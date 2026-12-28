@@ -4,8 +4,10 @@ import asyncio
 import contextlib
 import json
 import sys
+import time
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, replace
+from importlib.util import find_spec
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -135,7 +137,7 @@ async def plugin(mass: MusicAssistant, user: User) -> AsyncGenerator[Plugin]:
         await _add_engine(mass, service_url)
         with (
             patch.object(mass.music, "search", search),
-            patch(f"music_assistant.providers.{DOMAIN}.RETRY_WAIT", 0),
+            patch(f"music_assistant.providers.{DOMAIN}.engine.RETRY_WAIT", 0),
         ):
             page = f"http://127.0.0.1:{mass.webserver.publish_port}/{address}"
             yield Plugin(mass, provider, ai_query, page, session)
@@ -222,6 +224,74 @@ async def test_engine_gets_a_second_attempt(plugin: Plugin) -> None:
     assert job["error"]
 
 
+def _asks_to_wait(seconds: str) -> web.HTTPTooManyRequests:
+    return web.HTTPTooManyRequests(headers={"Retry-After": seconds})
+
+
+# enough text for four parts
+LONG_ARTICLE = "\n".join([ARTICLE, *(f"Paragraph {i}. {'Words. ' * 60}" for i in range(55))])
+
+
+async def test_long_wait_stops_the_article(plugin: Plugin) -> None:
+    """An engine that asks for a long wait is asked nothing more, not even for a new article."""
+    plugin.ai_query.side_effect = [ANSWER, _asks_to_wait("600")]
+    job = await plugin.build(text=LONG_ARTICLE, title="Long")
+    assert job["stage"] == "done", job
+    assert job["total"] == 0
+    assert plugin.ai_query.await_count == 2
+    _, guide = await plugin.ask(f"api/guide?id={job['guide_id']}")
+    assert len(guide["tracks"]) == 3
+    assert "Try again in 10 minutes" in guide["warnings"][0]
+    assert "Only the first 1 of the 4 parts" in guide["warnings"][0]
+
+    status, answer = await plugin.ask("api/build", {"text": ARTICLE, "title": "Next"})
+    assert status == 400
+    assert "Try again in 10 minutes" in answer["error"]
+    assert plugin.ai_query.await_count == 2
+
+
+async def test_failing_engine_stops_the_article(plugin: Plugin) -> None:
+    """An engine that fails twice in a row is not asked for the other parts."""
+    plugin.ai_query.side_effect = web.HTTPInternalServerError
+    job = await plugin.build(text=LONG_ARTICLE, title="Long")
+    assert job["stage"] == "failed"
+    assert "Try again in 1 minute." in job["error"]
+    assert plugin.ai_query.await_count == 2
+
+
+async def test_short_wait_is_kept(plugin: Plugin) -> None:
+    """A short wait is sat out before the engine is asked again."""
+    asked: list[float] = []
+
+    async def answer(_prompt: str) -> str:
+        asked.append(time.monotonic())
+        if len(asked) == 1:
+            raise _asks_to_wait("1")
+        return ANSWER
+
+    plugin.ai_query.side_effect = answer
+    with contextlib.ExitStack() as patches:
+        patches.enter_context(patch(f"music_assistant.providers.{DOMAIN}.engine.MIN_HOLD", 0))
+        # Music Assistant 2.12 and later keep a wait of their own, of a minute at least
+        if find_spec("music_assistant.controllers.ai.helpers"):
+            backoff = "music_assistant.controllers.ai.helpers.TEXT_ENGINE_BACKOFF"
+            patches.enter_context(patch(backoff, 1))
+        job = await plugin.build(text=ARTICLE, title="Short")
+    assert job["stage"] == "done", job
+    assert len(asked) == 2
+    assert asked[1] - asked[0] >= 1
+
+
+async def test_unreadable_part_is_skipped(plugin: Plugin) -> None:
+    """A part the engine answers badly is left out, as the engine itself works."""
+    plugin.ai_query.side_effect = ["No.", "No.", ANSWER, ANSWER, ANSWER]
+    job = await plugin.build(text=LONG_ARTICLE, title="Long")
+    assert job["stage"] == "done", job
+    _, guide = await plugin.ask(f"api/guide?id={job['guide_id']}")
+    assert "could not read 1 of the 4 parts" in guide["warnings"][0]
+    assert plugin.ai_query.await_count == 5
+
+
 async def test_refused_page_offers_to_paste(plugin: Plugin) -> None:
     """When the site refuses the server, the page learns that pasting the text helps."""
     module = f"music_assistant.providers.{DOMAIN}"
@@ -280,4 +350,8 @@ async def test_play_and_follow(plugin: Plugin) -> None:
         patch.object(queues, "get_active_queue", return_value=queue),
     ):
         now = (await plugin.ask("api/now?player_id=speaker"))[1]
+        # the page asks every few seconds, and the notes are only searched once
+        with patch(f"music_assistant.providers.{DOMAIN}._find_note") as find_note:
+            assert (await plugin.ask("api/now?player_id=speaker"))[1] == now
+        find_note.assert_not_called()
     assert now == {"guide_id": job["guide_id"], "index": 1, "playing": True}
