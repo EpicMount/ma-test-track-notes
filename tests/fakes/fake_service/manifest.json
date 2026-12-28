@@ -1,0 +1,11 @@
+{
+  "type": "music",
+  "domain": "fake_service",
+  "stage": "beta",
+  "name": "Fake Service",
+  "description": "A streaming service for the tests of this repository, which keeps everything in memory.",
+  "codeowners": ["@EpicMount"],
+  "requirements": [],
+  "documentation": "https://github.com/EpicMount/ma-test-track-notes",
+  "multi_instance": true
+}

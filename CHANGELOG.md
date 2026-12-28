@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0 - 2026-12-28
+
+- New design. The note of the song that plays is shown large, in the colour of what it tests, with
+  covers and a filter by bass, mids, treble, soundstage and dynamics.
+- Transport controls for the chosen player: play, pause, skip, seek, repeat and volume. Times in a
+  note play the song from there. All songs are in the queue, so you can go back as well.
+- Only lossless copies are used, unless you allow others in the settings. The page warns when a
+  music source sends a lossy format after all.
+- Save the song that plays, or all songs, to a playlist at your streaming service.
+- Look for the songs of an article again, to replace lossy copies that version 0.1 picked.
+- Write down how a song sounded.
+- Pick the AI for each article on the page, such as Claude, Gemini, ChatGPT or a local model.
+- The page shows which AI wrote the notes.
+- An article can be read by more than one AI, to compare their notes.
+- The README explains how to connect each kind of AI.
+
 ## 0.1.1 - 2026-12-27
 
 - When the AI engine asks to wait or keeps failing, no more of the article is sent to it, and new

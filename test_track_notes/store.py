@@ -10,6 +10,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Final, Self
 
+from .extract import guess_area
+
 LOGGER = logging.getLogger(__name__)
 FORMAT: Final = 1
 
@@ -31,6 +33,28 @@ class NotedTrack:
     same_recording: bool = True
     # the ids the track has at each music source, as "instance:item id", to know it while it plays
     ids: list[str] = field(default_factory=list)
+    lossless: bool = False
+    album: str = ""
+    # seconds, 0 when not known
+    duration: int = 0
+    # where the server finds the cover: a path or address, and the provider that can read it
+    image: str = ""
+    image_provider: str = ""
+    # one of the areas of the prompt
+    area: str = ""
+    # what the user wrote about how the song sounded
+    impression: str = ""
+
+
+@dataclass
+class SavedPlaylist:
+    """The playlist of a guide at a streaming service of the user."""
+
+    # the id at the service, "" when it has to be made (again)
+    playlist_id: str
+    url: str = ""
+    # which songs of the guide were saved to it
+    songs: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -46,6 +70,11 @@ class Guide:
     # its number in the library, which names another playlist once the library was rebuilt
     playlist_id: str | None = None
     warnings: list[str] = field(default_factory=list)
+    # the AI engine that wrote the notes, by id and by name; version 0.1.0 did not keep it
+    engine: str = ""
+    engine_name: str = ""
+    # the playlists at streaming services, by the instance id of the service in Music Assistant
+    saved: dict[str, SavedPlaylist] = field(default_factory=dict)
 
     @classmethod
     def from_json(cls, content: dict[str, Any]) -> Self:
@@ -56,6 +85,13 @@ class Guide:
         """
         values = {key: value for key, value in content.items() if key != "format"}
         values["tracks"] = [NotedTrack(**track) for track in values["tracks"]]
+        values["saved"] = {
+            service: SavedPlaylist(**saved) for service, saved in values.get("saved", {}).items()
+        }
+        for track in values["tracks"]:
+            # version 0.1 kept the format as text only, with a bit depth just for lossless ones
+            track.lossless = track.lossless or "/" in track.quality
+            track.area = track.area or guess_area(f"{track.tests} {track.listen_for}")
         return cls(**values)
 
 

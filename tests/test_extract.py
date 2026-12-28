@@ -20,7 +20,7 @@ def test_reply_in_a_code_block() -> None:
     """An answer with text or a code fence around the JSON is read."""
     answer = json.dumps({"tracks": [_entry("\u201cDoin' It Again\u201d", listen_for="Hear\nit.")]})
     tracks = parse_reply(f"Here you go [as asked]:\n```json\n{answer}\n```", TEXT)
-    assert tracks == [ArticleTrack("Doin' It Again", "The Examples", "Bass", "Hear it.")]
+    assert tracks == [ArticleTrack("Doin' It Again", "The Examples", "Bass", "Hear it.", "bass")]
 
 
 def test_made_up_songs_are_left_out() -> None:

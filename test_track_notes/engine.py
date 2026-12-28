@@ -93,11 +93,13 @@ class EngineCaller:
                 self._hold(uid, err.seconds)
                 if last_attempt or self._get_wait(uid) > MAX_WAIT:
                     self.check_hold(uid)
+                    raise
                 await asyncio.sleep(self._get_wait(uid))
             except ResourceTemporarilyUnavailable:
                 if last_attempt:
                     self._hold(uid, 0)
                     self.check_hold(uid)
+                    raise
                 await asyncio.sleep(RETRY_WAIT)
             else:
                 try:
