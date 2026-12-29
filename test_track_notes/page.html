@@ -82,8 +82,14 @@
   /* start page */
   #form { display: grid; gap: 16px; margin: 22px 0 40px; padding: 22px; background: var(--panel); border-radius: 10px; }
   #form label { display: block; margin-bottom: 5px; font-weight: 600; }
-  #form .row input { flex: 1 1 280px; width: auto; }
-  #paste { display: grid; gap: 16px; }
+  #source { display: block; min-height: 68px; }
+  #source.long { min-height: 220px; }
+  #source-help { max-width: 75ch; margin-top: 6px; }
+  .lists { columns: 2 320px; column-gap: 32px; margin: 12px 0 32px; }
+  .lists li { break-inside: avoid; padding: 5px 0; }
+  .lists button { text-align: left; }
+  #guide-links { margin-top: 32px; }
+  #guide-links summary { cursor: pointer; font-weight: 600; }
   .intro { max-width: 62ch; margin-top: 8px; }
   .guides { margin-top: 12px; }
   .guides button {
@@ -241,36 +247,36 @@
 
   <section id="home">
     <h1>Test Track Notes</h1>
-    <p class="intro muted">Turn an article about test tracks into a lossless playlist that tells you what to listen for.</p>
+    <p class="intro muted">Turn anything written about good recordings into a lossless playlist that tells you what to listen for.</p>
     <p id="no-engine" class="message bad notice" hidden>
       Music Assistant has no AI yet, so articles can't be read. Connect one, such as Claude, Gemini,
       ChatGPT or a local model, and pick it under Settings &gt; AI.
     </p>
     <form id="form" hidden>
       <div>
-        <label for="url">Headphonesty article</label>
-        <div class="row">
-          <input id="url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://www.headphonesty.com/…">
-          <button id="build" class="button">Make playlist</button>
-        </div>
+        <label for="source">Article</label>
+        <textarea id="source" rows="2" spellcheck="false" aria-describedby="source-help" placeholder="https://… or the text itself"></textarea>
+        <p id="source-help" class="muted">Paste the address of any article that names songs, such as a list of test tracks or a review. If a site does not let Music Assistant read it, paste its text here instead.</p>
+      </div>
+      <div id="title-field" hidden>
+        <label for="title">Playlist name (optional)</label>
+        <input id="title" type="text" maxlength="200" autocomplete="off">
+      </div>
+      <div id="origin-field" hidden>
+        <label for="origin">Address of the article (optional)</label>
+        <input id="origin" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…" aria-describedby="origin-help">
+        <p id="origin-help" class="muted">Credits the writer with a link beside the songs.</p>
       </div>
       <div id="engine-field">
         <label for="engine">AI that writes the notes</label>
         <select id="engine"></select>
       </div>
-      <div><button id="show-paste" type="button" class="link" aria-expanded="false">Paste the text instead</button></div>
-      <div id="paste" hidden>
-        <div>
-          <label for="title">Playlist name</label>
-          <input id="title" type="text" maxlength="200" autocomplete="off">
-        </div>
-        <div>
-          <label for="text">Text of the article</label>
-          <textarea id="text" aria-describedby="text-help"></textarea>
-          <p id="text-help" class="muted">Open the article in your browser, select everything, copy it and paste it here. This works for articles from other sites too.</p>
-        </div>
-      </div>
+      <div><button id="build" class="button">Make playlist</button></div>
     </form>
+    <div id="job-links" hidden>
+      <h2>Lists on that page</h2>
+      <ul class="lists"></ul>
+    </div>
     <h2>Your articles</h2>
     <p id="empty" class="muted" hidden>None yet. Playlists you make show up here with their notes.</p>
     <ul id="guides" class="guides"></ul>
@@ -279,6 +285,7 @@
   <section id="guide" hidden>
     <div class="top"><button id="back" type="button" class="link">All articles</button></div>
     <h1 id="guide-title" tabindex="-1"></h1>
+    <p id="guide-credit" hidden></p>
     <p id="guide-info" class="muted"></p>
     <div id="stage" hidden>
       <img id="stage-cover" class="cover" alt="">
@@ -322,6 +329,10 @@
 
     <div id="areas" role="group" aria-label="Show songs that test"></div>
     <ol id="tracks"></ol>
+    <details id="guide-links" hidden>
+      <summary>More lists on the page of this article</summary>
+      <ul class="lists"></ul>
+    </details>
   </section>
 </main>
 
@@ -522,6 +533,7 @@
     $("form").hidden = !state.can_edit || busy;
     $("build").disabled = !state.engines.length;
     renderEngines();
+    renderLinks($("job-links"), state.job?.stage === "failed" ? state.job.links : []);
     $("empty").hidden = state.guides.length > 0;
     $("guides").replaceChildren(...state.guides.map((entry) => {
       const item = element("li");
@@ -594,22 +606,46 @@
   async function finish(job) {
     if (job.stage === "done") {
       if (!guide || guide.guide_id === job.guide_id) await openGuide(job.guide_id, Boolean(guide));
-      for (const id of ["url", "title", "text"]) $(id).value = "";
-      showPaste(false);
+      for (const id of ["source", "title", "origin"]) $(id).value = "";
+      renderSource();
       show(job.message, false);
     } else if (job.stage === "failed") {
-      show(job.blocked ? `${job.error} Paste the text of the article below instead.` : job.error);
+      show(job.blocked ? `${job.error} Open it in your browser, select everything, copy it and paste it here.` : job.error);
       if (job.blocked) {
-        showPaste(true);
-        $("text").focus();
+        $("origin").value = $("source").value.trim() || job.title;
+        $("source").value = "";
+        renderSource();
+        $("source").focus();
       }
     }
   }
 
-  function showPaste(visible) {
-    $("paste").hidden = !visible;
-    $("show-paste").setAttribute("aria-expanded", String(visible));
-    $("show-paste").textContent = visible ? "Use only the address" : "Paste the text instead";
+  // one word with a dot in it is an address, anything else is the text of an article
+  const isAddress = (text) => /^\S+\.\S+$/.test(text);
+
+  function renderSource() {
+    const text = $("source").value.trim();
+    const pasted = Boolean(text) && !isAddress(text);
+    $("title-field").hidden = $("origin-field").hidden = !pasted;
+    $("source").classList.toggle("long", pasted);
+  }
+
+  // links to other lists, each of which makes a playlist
+  function renderLinks(box, links) {
+    box.hidden = !links.length || !state.can_edit;
+    box.querySelector("ul").replaceChildren(...links.map(({ title, url }) => {
+      const item = element("li");
+      const button = element("button", title, "link");
+      button.type = "button";
+      button.title = url;
+      button.disabled = isBusy(state.job) || !state.engines.length;
+      button.onclick = () => {
+        if (guide) $("back").onclick();
+        start("api/build", { url, engine: $("engine").value });
+      };
+      item.append(button);
+      return item;
+    }));
   }
 
   // start work that takes a while and follow it
@@ -633,15 +669,22 @@
     $("guide-title").textContent = guide.title;
     ma?.setTitle?.(guide.title);
     const found = guide.tracks.filter((track) => track.playable).length;
-    $("guide-info").textContent = `${found} of ${guide.tracks.length} songs. Notes written from the article by ${guide.engine_name || "AI"}. `;
+    $("guide-credit").replaceChildren();
+    if (guide.site || guide.author) {
+      const by = [guide.author && `by ${guide.author}`, guide.site && `on ${guide.site}`].filter(Boolean).join(" ");
+      $("guide-credit").append(`From an article ${by}. `);
+    }
     if (guide.url) {
-      const link = element("a", "Read the article");
+      const link = element("a", "Read the original article");
       link.href = guide.url;
       link.target = "_blank";
       link.rel = "noopener noreferrer";
-      $("guide-info").append(link);
+      $("guide-credit").append(link);
     }
+    $("guide-credit").hidden = !$("guide-credit").childNodes.length;
+    $("guide-info").textContent = `${found} of ${guide.tracks.length} songs. Notes written from the article by ${guide.engine_name || "AI"}.`;
     $("guide-warnings").replaceChildren(...guide.warnings.map((text) => element("p", text, "warn notice")));
+    renderLinks($("guide-links"), guide.links);
     $("outdated").hidden = !guide.outdated || !state.can_edit;
     $("play").hidden = !state.can_play || !found;
     $("update").hidden = $("delete").hidden = !state.can_edit;
@@ -951,20 +994,21 @@
 
   $("form").onsubmit = (event) => {
     event.preventDefault();
-    const pasted = !$("paste").hidden;
-    if (pasted && $("text").value.trim() && !$("title").value.trim()) {
-      show("Give the playlist a name.");
-      $("title").focus();
-      return;
-    }
+    const text = $("source").value.trim();
+    const pasted = !isAddress(text);
     start("api/build", {
-      url: $("url").value,
+      url: pasted ? $("origin").value : text,
       engine: $("engine").value,
       title: pasted ? $("title").value : "",
-      text: pasted ? $("text").value : "",
+      text: pasted ? text : "",
     });
   };
-  $("show-paste").onclick = () => showPaste($("paste").hidden);
+  $("source").oninput = renderSource;
+  $("source").onkeydown = (event) => {
+    if (event.key !== "Enter" || event.shiftKey || !isAddress($("source").value.trim())) return;
+    event.preventDefault();
+    $("form").requestSubmit();
+  };
   $("cancel").onclick = () => attempt(async () => { await ask("api/cancel", {}); await refresh(); });
   $("play").onclick = () => jump(0, 0);
   $("toggle").onclick = toggle;

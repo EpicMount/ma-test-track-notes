@@ -29,6 +29,12 @@ def test_made_up_songs_are_left_out() -> None:
     assert [track.title for track in parse_reply(json.dumps(entries), TEXT)] == ["Glass"]
 
 
+def test_kind_of_recording_may_be_added() -> None:
+    """A title is known without what the engine adds between brackets."""
+    reply = json.dumps([_entry("Glass (Live)"), _entry("(Remastered)")])
+    assert [track.title for track in parse_reply(reply, TEXT)] == ["Glass (Live)"]
+
+
 @pytest.mark.parametrize("reply", ["", "I can't do that.", '{"tracks": [{"title": "Gl', '{"a": 1}'])
 def test_unusable_reply(reply: str) -> None:
     """An answer that is cut off or no list of tracks is an error, so it is asked again."""

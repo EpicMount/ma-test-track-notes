@@ -347,11 +347,43 @@ async def test_refused_page_offers_to_paste(plugin: Plugin) -> None:
     assert (job["stage"], job["blocked"]) == ("failed", True)
 
 
+async def test_page_of_links(plugin: Plugin) -> None:
+    """A page that only links to lists offers those, and notes keep the links of their page."""
+    module = f"music_assistant.providers.{DOMAIN}"
+    article = sys.modules[f"{module}.article"]
+    url = "https://www.example.com/lists"
+    links = (article.Link("The best bass tracks", "https://www.example.com/bass"),)
+    page = article.Article("Lists", (article.Block("Our lists."),), url, links)
+    wanted = [{"title": "The best bass tracks", "url": "https://www.example.com/bass"}]
+    with patch(f"{module}.fetch_article", AsyncMock(return_value=page)):
+        plugin.ai_query.side_effect = ['{"tracks": []}']
+        job = await plugin.build(url=url)
+    assert (job["stage"], job["links"]) == ("failed", wanted)
+    assert "Pick one" in job["error"]
+
+    plugin.ai_query.side_effect = None
+    page = article.Article(
+        "Songs", article.parse_text(ARTICLE, "Songs").blocks, url, links, "Sample Audio", "Ann"
+    )
+    with patch(f"{module}.fetch_article", AsyncMock(return_value=page)):
+        job = await plugin.build(url=url)
+    assert job["stage"] == "done", job
+    _, guide = await plugin.ask(f"api/guide?id={job['guide_id']}")
+    assert (guide["url"], guide["links"]) == (url, wanted)
+    assert (guide["site"], guide["author"]) == ("Sample Audio", "Ann")
+
+    # the address alone tells the site of pasted text
+    pasted = "https://www.example.com/pasted"
+    job = await plugin.build(text=ARTICLE, url=pasted)
+    _, guide = await plugin.ask(f"api/guide?id={job['guide_id']}")
+    assert (guide["url"], guide["site"], guide["author"]) == (pasted, "example.com", "")
+
+
 async def test_bad_requests(plugin: Plugin) -> None:
     """The page gets an error it can show for what can not be done."""
     for path, body in (
         ("api/build", {}),
-        ("api/build", {"text": ARTICLE}),
+        ("api/build", {"text": " "}),
         ("api/build", {"url": "http://192.168.1.1/x"}),
         ("api/build", ["text"]),
         ("api/play", {"id": "nope", "index": 0}),

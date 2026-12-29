@@ -1,10 +1,11 @@
 # Test Track Notes for Music Assistant
 
-A [Music Assistant](https://music-assistant.io) plugin that turns an article about test tracks
-into a playlist, with a note beside each song on what to listen for.
+A [Music Assistant](https://music-assistant.io) plugin that turns any article that names
+songs into a playlist, with a note beside each song on what to listen for.
 
-Give it the address of a [Headphonesty](https://www.headphonesty.com) article. Your AI engine
-lists the songs and writes a short note for each from what the article says. The plugin then finds
+Give it the address or the text of a list of test tracks, a hi-fi review or anything else written
+about good recordings, from sites such as What Hi-Fi? and Headphonesty. Your AI engine lists the
+songs and writes a short note for each from what the article says. The plugin then finds
 the songs in your own music sources and makes the playlist.
 
 ![The page while a song plays: its note in large text, the songs of the article below it and the player controls at the bottom](docs/images/playing.png)
@@ -36,7 +37,7 @@ the songs in your own music sources and makes the playlist.
 
 The songs, covers and notes in the pictures are made up.
 
-This project is not affiliated with Headphonesty.
+This project is not affiliated with any of the sites it can read.
 
 ## What you need
 
@@ -117,9 +118,17 @@ The page opens in a tab of its own. From Music Assistant inside Home Assistant, 
 address of Music Assistant on your home network, so it only loads while you are at home. The
 playlists, and **What to listen for** in the menu of a track, work everywhere.
 
-Headphonesty may refuse to give the page to a server. The plugin does not try to get around that.
-It asks you to paste the text instead: open the article in your browser, select everything, copy
-it and paste it. That works for articles from other sites too.
+Any page or text that names songs will do: a list of test tracks, a review, a column or a forum
+thread. Albums named without a song are left out. When a page links to more lists on the same site,
+they show up with its notes, or in place of them when it names no songs itself. Choose one to make
+its playlist.
+
+Some sites refuse to give a page to a server, or only show it in a browser. The plugin does not try
+to get around that. It asks you to paste the text instead: open the article in your browser, select
+everything, copy it and paste it in the same box.
+
+The page with the songs names the author and the site when the article tells them, and links to the
+original. For pasted text, fill in the address of the article to give that credit.
 
 **Look for songs again** searches for all songs of an article once more, for example after you
 added a music source. It replaces the playlist and keeps the notes, yours included. Use it once for
@@ -151,7 +160,8 @@ To make a playlist again with the same AI, delete it on the page first.
 
 - The text of the article goes to the AI engine you picked, which can be one on your own network.
   Nothing about you or your music does.
-- Only `headphonesty.com` is ever fetched, and only the address you give.
+- Only the page you give the address of is fetched, or the list you choose on it. Addresses on your
+  own network are refused.
 - Notes are kept in the data folder of Music Assistant, in `test_track_notes`. Removing the plugin
   under Settings > Plugins deletes the notes and leaves the playlists. Removing it only in the
   Marketplace keeps the notes, for when you install it again.
