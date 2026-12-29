@@ -4,25 +4,33 @@ from __future__ import annotations
 
 import asyncio
 import re
-from dataclasses import dataclass
+import socket
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
+from ipaddress import IPv6Address, IPv6Network, ip_address
 from typing import TYPE_CHECKING, Final, override
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
-from aiohttp import ClientError, ClientSession, ClientTimeout
+from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, ThreadedResolver
+from aiohttp.abc import AbstractResolver, ResolveResult
 from music_assistant_models.errors import InvalidDataError, ResourceTemporarilyUnavailable
+
+from music_assistant.constants import MASS_USER_AGENT
+from music_assistant.helpers.util import is_public_url
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-ALLOWED_HOSTS: Final = frozenset({"headphonesty.com", "www.headphonesty.com"})
 MAX_PAGE_BYTES: Final = 5 * 1024 * 1024
 MAX_ARTICLE_CHARS: Final = 200_000
-MAX_REDIRECTS: Final = 3
+MAX_REDIRECTS: Final = 5
+MAX_LINKS: Final = 100
 FETCH_TIMEOUT: Final = ClientTimeout(total=30)
 
 # characters of one part: small enough that the reply for it fits the output limit of most engines
 PART_CHARS: Final = 7000
+# a shorter line of a copied page is rather a part of its menu than its title
+MIN_TITLE_CHARS: Final = 20
 HEADINGS: Final = ("h1", "h2", "h3", "h4", "h5", "h6")
 _BLOCK_TAGS: Final = frozenset(
     {*HEADINGS, "p", "li", "ul", "ol", "div", "section", "article", "blockquote", "br", "tr"}
@@ -37,7 +45,6 @@ _SKIPPED_TAGS: Final = frozenset(
         "nav",
         "footer",
         "aside",
-        "form",
         "button",
         "iframe",
         "figcaption",
@@ -46,6 +53,18 @@ _SKIPPED_TAGS: Final = frozenset(
 _COMMENT_IDS: Final = frozenset({"comments", "respond", "disqus_thread"})
 # an <article> with less text than this is a card that links to another article
 _MIN_ARTICLE_CHARS: Final = 1500
+# a page with less text than this only shows its article in a browser
+_MIN_PAGE_CHARS: Final = 200
+_PAGE_TYPES: Final = frozenset({"text/html", "application/xhtml+xml", "text/plain"})
+# parts of an address that tell where a visitor came from, not which article it is
+_TRACKING: Final = re.compile(r"utm_\w+|fbclid|gclid|mc_[ce]id|igshid", re.IGNORECASE)
+# what the link to another list of songs has in its text
+_LIST_WORDS: Final = re.compile(
+    r"\b(tracks?|songs?|playlists?|albums?|recordings?|soundtracks?|(test|demo) (records?|music))\b",
+    re.IGNORECASE,
+)
+# IPv4 addresses inside IPv6 ones, for networks without IPv4
+_NAT64: Final = IPv6Network("64:ff9b::/96")
 
 
 class ArticleBlockedError(ResourceTemporarilyUnavailable):
@@ -61,82 +80,156 @@ class Block:
 
 
 @dataclass(frozen=True)
+class Link:
+    """A link to an article that may hold more songs."""
+
+    title: str
+    url: str
+
+
+@dataclass(frozen=True)
 class Article:
     """The readable text of an article."""
 
     title: str
     blocks: tuple[Block, ...]
     url: str | None = None
+    # other lists of songs on the same site, as some pages hold little else
+    links: tuple[Link, ...] = ()
+
+
+class PublicResolver(AbstractResolver):
+    """Looks up the addresses of websites, and leaves out those of the network at home."""
+
+    def __init__(self) -> None:
+        """Initialize with the resolver of the system."""
+        self._resolver = ThreadedResolver()
+
+    @override
+    async def resolve(
+        self, host: str, port: int = 0, family: socket.AddressFamily = socket.AF_INET
+    ) -> list[ResolveResult]:
+        """
+        Return the public addresses of a host.
+
+        :param host: The host.
+        :param port: The port to connect to.
+        :param family: The kind of address to look for.
+        :raises OSError: When it has none.
+        """
+        found = await self._resolver.resolve(host, port, family)
+        if public := [result for result in found if _is_public(result["host"])]:
+            return public
+        raise OSError(None, "The address is not on the internet")
+
+    @override
+    async def close(self) -> None:
+        """Release the resolver of the system."""
+        await self._resolver.close()
+
+
+def open_session() -> ClientSession:
+    """
+    Return an HTTP session that only reaches the internet, to be closed after use.
+
+    The addresses come from users and from redirects, which may not lead the server to a device
+    on its own network, whatever the name of the host.
+    """
+    return ClientSession(
+        connector=TCPConnector(resolver=PublicResolver()),
+        headers={"User-Agent": MASS_USER_AGENT},
+    )
 
 
 def check_url(url: str) -> str:
     """
-    Return the address of an article, without its query and fragment.
+    Return the address of an article, without what only tracks the visitor.
 
     :param url: The address as the user gave it.
-    :raises InvalidDataError: When it is no https address on Headphonesty.
+    :raises InvalidDataError: When it is no address of a page on the internet.
     """
     url = url.strip()
     if "://" not in url:
         url = f"https://{url}"
     try:
         parts = urlsplit(url)
-        port = parts.port
+        host, port = (parts.hostname or "").lower(), parts.port
     except ValueError as err:
         raise InvalidDataError("That is not a web address.") from err
     if (
         parts.scheme not in {"http", "https"}
-        or (parts.hostname or "").lower() not in ALLOWED_HOSTS
-        or port not in {None, 443}
+        or re.search(r"\s", url)
+        or port not in {None, 80, 443}
         or parts.username is not None
-        or not parts.path.strip("/")
+        or not is_public_url(f"https://{parts.netloc}")
     ):
-        raise InvalidDataError(
-            "Give the address of an article on headphonesty.com, "
-            "or paste the text of an article from another site."
-        )
-    return f"https://{(parts.hostname or '').lower()}{parts.path}"
+        raise InvalidDataError("That is not the address of a page on the internet.")
+    query = urlencode(
+        [
+            (name, value)
+            for name, value in parse_qsl(parts.query, keep_blank_values=True)
+            if not _TRACKING.fullmatch(name)
+        ]
+    )
+    if not parts.path.strip("/") and not query:
+        raise InvalidDataError("Give the address of an article, not of a whole site.")
+    host = f"[{host}]" if ":" in host else host
+    return f"https://{host}{parts.path or '/'}{'?' if query else ''}{query}"
 
 
 async def fetch_article(session: ClientSession, url: str) -> Article:
     """
-    Fetch an article from Headphonesty and return its text.
+    Fetch an article and return its text.
 
-    :param session: The HTTP session of the server.
+    :param session: An HTTP session of open_session.
     :param url: The address of the article.
-    :raises ArticleBlockedError: When the site refuses to give the page.
+    :raises ArticleBlockedError: When the site does not give the text of the page.
     """
     target = check_url(url)
     for _ in range(MAX_REDIRECTS + 1):
+        site = _get_site(target)
         try:
             async with session.get(
                 target, timeout=FETCH_TIMEOUT, allow_redirects=False
             ) as response:
                 if response.status in {301, 302, 303, 307, 308}:
-                    # each hop is checked, so a redirect never leads the server elsewhere
                     target = check_url(urljoin(target, response.headers.get("Location", "")))
                     continue
                 if response.status in {404, 410}:
-                    raise InvalidDataError("Headphonesty has no article at that address.")
+                    raise InvalidDataError(f"{site} has no page at that address.")
                 if response.status != 200:
                     raise ArticleBlockedError(
-                        f"Headphonesty did not give the page (HTTP {response.status})."
+                        f"{site} did not give the page (HTTP {response.status})."
                     )
+                if response.content_type not in _PAGE_TYPES:
+                    raise InvalidDataError("That address is not of a web page.")
                 body = bytearray()
                 async for data in response.content.iter_chunked(64 * 1024):
                     body += data
                     if len(body) > MAX_PAGE_BYTES:
                         raise InvalidDataError("That page is too large to read.")
-                charset = response.charset or "utf-8"
+                charset = response.charset
         except (ClientError, TimeoutError) as err:
-            raise ArticleBlockedError("Headphonesty could not be reached.") from err
-        try:
-            html = body.decode(charset, errors="replace")
-        except LookupError:
-            html = body.decode("utf-8", errors="replace")
+            raise ArticleBlockedError(f"{site} could not be reached.") from err
         # a long page takes a while to parse, which may not hold up playback
-        return await asyncio.to_thread(parse_html, html, target)
-    raise ArticleBlockedError("Headphonesty redirected the page too often.")
+        article = await asyncio.to_thread(_read_page, bytes(body), charset, target)
+        if _length(article.blocks) < _MIN_PAGE_CHARS:
+            raise ArticleBlockedError(f"{site} only shows this page in a browser.")
+        return article
+    raise ArticleBlockedError(f"{_get_site(target)} redirected the page too often.")
+
+
+def _read_page(body: bytes, charset: str | None, url: str) -> Article:
+    """Return the article in a page as it was sent."""
+    if charset is None:
+        # older sites only tell it in the page itself
+        declared = re.search(rb"""<meta[^>]+charset=["']?([\w-]+)""", body[:4096], re.IGNORECASE)
+        charset = declared[1].decode("ascii", "ignore") if declared else "utf-8"
+    try:
+        html = body.decode(charset, errors="replace")
+    except LookupError:
+        html = body.decode("utf-8", errors="replace")
+    return parse_html(html, url)
 
 
 def parse_html(html: str, url: str | None = None) -> Article:
@@ -150,12 +243,15 @@ def parse_html(html: str, url: str | None = None) -> Article:
     parser.feed(html)
     parser.close()
     parser.flush()
-    longest = max(parser.articles, key=_length, default=[])
-    blocks = longest if _length(longest) >= _MIN_ARTICLE_CHARS else parser.blocks
-    title = parser.meta_title or parser.first_h1 or parser.page_title or "Test tracks"
-    # the name of the site after the title
-    title = re.sub(r"\s+[|\u2013-]\s+Headphonesty\s*$", "", title, flags=re.IGNORECASE)
-    return Article(title=title, blocks=_limit(blocks), url=url)
+    longest = max(parser.articles, key=lambda found: _length(found.blocks), default=_Content())
+    content = longest if _length(longest.blocks) >= _MIN_ARTICLE_CHARS else parser.page
+    title = parser.meta_title or parser.first_h1 or _clean(parser.page_title) or "Test tracks"
+    return Article(
+        title=_strip_site(title, parser.site_name, url),
+        blocks=_limit(content.blocks),
+        url=url,
+        links=_find_lists(content.links, url) if url else (),
+    )
 
 
 def parse_text(text: str, title: str) -> Article:
@@ -163,14 +259,19 @@ def parse_text(text: str, title: str) -> Article:
     Return the article in a text the user pasted.
 
     :param text: The text of the article.
-    :param title: The title the user gave; the first line of a copied page is often its menu.
+    :param title: The title the user gave. Without one it is the first line that can be a title,
+        as a copied page often starts with its menu.
     """
     lines = [line for raw in text.splitlines() if (line := _clean(raw))]
     if not lines:
         raise InvalidDataError("Paste the text of the article.")
     # pasted text lost its markup: a short line that is no sentence is most likely a heading
     blocks = [Block(line, heading=len(line) <= 100 and line[-1] not in ".:;,") for line in lines]
-    return Article(title=_clean(title), blocks=_limit(blocks))
+    title = _clean(title) or next(
+        (block.text for block in blocks if block.heading and len(block.text) >= MIN_TITLE_CHARS),
+        "Pasted article",
+    )
+    return Article(title=title, blocks=_limit(blocks))
 
 
 def split_article(article: Article, part_chars: int = PART_CHARS) -> list[str]:
@@ -200,18 +301,31 @@ def split_article(article: Article, part_chars: int = PART_CHARS) -> list[str]:
     return parts
 
 
+@dataclass
+class _Content:
+    """What an element of a page holds."""
+
+    blocks: list[Block] = field(default_factory=list)
+    # the text and the address of each link
+    links: list[tuple[str, str]] = field(default_factory=list)
+
+
 class _ArticleParser(HTMLParser):
-    """Collects the headings and paragraphs of a page, per <article> and for the whole page."""
+    """Collects the headings, paragraphs and links of a page, per <article> and for the whole page."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.blocks: list[Block] = []
-        self.articles: list[list[Block]] = []
+        self.page = _Content()
+        self.articles: list[_Content] = []
         self.meta_title = ""
+        self.site_name = ""
         self.page_title = ""
         self.first_h1 = ""
-        self._open_articles: list[list[Block]] = []
+        self._open_articles: list[_Content] = []
         self._text: list[str] = []
+        # the link being read
+        self._link = ""
+        self._link_text: list[str] = []
         self._heading = False
         self._in_h1 = False
         self._in_title = False
@@ -228,6 +342,8 @@ class _ArticleParser(HTMLParser):
         if tag == "meta":
             if attributes.get("property") == "og:title":
                 self.meta_title = _clean(attributes.get("content") or "")
+            elif attributes.get("property") == "og:site_name":
+                self.site_name = _clean(attributes.get("content") or "")
             return
         if tag in _SKIPPED_TAGS or attributes.get("id") in _COMMENT_IDS:
             self.flush()
@@ -235,14 +351,17 @@ class _ArticleParser(HTMLParser):
             return
         if tag == "title":
             self._in_title = True
+        if tag == "a":
+            self._link = attributes.get("href") or ""
+            self._link_text.clear()
         if tag in _BLOCK_TAGS:
             self.flush()
             self._heading = tag in HEADINGS or (self._heading and tag == "br")
             self._in_h1 = tag == "h1"
         if tag == "article":
-            blocks: list[Block] = []
-            self.articles.append(blocks)
-            self._open_articles.append(blocks)
+            content = _Content()
+            self.articles.append(content)
+            self._open_articles.append(content)
 
     @override
     def handle_endtag(self, tag: str) -> None:
@@ -253,6 +372,11 @@ class _ArticleParser(HTMLParser):
             return
         if tag == "title":
             self._in_title = False
+        if tag == "a" and self._link:
+            link = (_clean("".join(self._link_text)), self._link)
+            for content in (self.page, *self._open_articles):
+                content.links.append(link)
+            self._link = ""
         if tag in _BLOCK_TAGS:
             self.flush()
             self._heading = self._in_h1 = False
@@ -267,6 +391,8 @@ class _ArticleParser(HTMLParser):
             self.page_title += data
         else:
             self._text.append(data)
+            if self._link:
+                self._link_text.append(data)
 
     def flush(self) -> None:
         """End the current paragraph."""
@@ -277,9 +403,53 @@ class _ArticleParser(HTMLParser):
         if self._in_h1 and not self.first_h1:
             self.first_h1 = text
         block = Block(text, self._heading)
-        self.blocks.append(block)
-        for blocks in self._open_articles:
-            blocks.append(block)
+        for content in (self.page, *self._open_articles):
+            content.blocks.append(block)
+
+
+def _find_lists(links: Iterable[tuple[str, str]], page: str) -> tuple[Link, ...]:
+    """Return the links of a page that lead to other lists of songs on its site."""
+    found: dict[str, Link] = {}
+    for text, address in links:
+        if not MIN_TITLE_CHARS <= len(text) <= 200 or not _LIST_WORDS.search(text):
+            continue
+        try:
+            url = check_url(urljoin(page, address))
+        except InvalidDataError, ValueError:
+            continue
+        if url != page and _get_site(url) == _get_site(page):
+            found.setdefault(url, Link(text, url))
+    return tuple(found.values())[:MAX_LINKS]
+
+
+def _strip_site(title: str, site_name: str, url: str | None) -> str:
+    """Return the title of a page without the name of the site after it."""
+    head, separator, tail = re.sub(r"\s+[|\u2013\u2014-]\s+", "\n", title).rpartition("\n")
+    names = {_squash(site_name), *map(_squash, _get_site(url or "").split("."))}
+    if separator and (name := _squash(tail)) and name in names:
+        return title[: len(title) - len(tail)].rstrip(" |\u2013\u2014-") if head else title
+    return title
+
+
+def _squash(text: str) -> str:
+    """Return only the letters and digits of a text, in lower case."""
+    return re.sub(r"[\W_]+", "", text.casefold())
+
+
+def _get_site(url: str) -> str:
+    """Return the name of the site of an address."""
+    return (urlsplit(url).hostname or "").removeprefix("www.")
+
+
+def _is_public(address: str) -> bool:
+    """Return whether an IP address is on the internet."""
+    ip = ip_address(address.partition("%")[0])
+    if isinstance(ip, IPv6Address):
+        if ip in _NAT64:
+            ip = ip_address(int(ip) & 0xFFFFFFFF)
+        elif ip.ipv4_mapped or ip.sixtofour:
+            ip = ip.ipv4_mapped or ip.sixtofour or ip
+    return ip.is_global and not ip.is_multicast
 
 
 def _limit(blocks: Iterable[Block]) -> tuple[Block, ...]:

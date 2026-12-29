@@ -1,7 +1,7 @@
 """
 Test Track Notes: a playlist and listening notes out of an article about test tracks.
 
-The user gives the address of an article on Headphonesty, or pastes the text of any article. The
+The user gives the address of an article, or pastes its text. The
 AI engine of the server lists the songs in it and what to listen for in each, the plugin finds
 them in the music sources of the user and puts them in a playlist. Its page shows the notes next
 to the songs and follows along with what plays.
@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -51,6 +51,7 @@ from .article import (
     ArticleBlockedError,
     check_url,
     fetch_article,
+    open_session,
     parse_text,
     split_article,
 )
@@ -93,6 +94,8 @@ class Job:
     error: str = ""
     # the site refused to give the page, so the page offers to paste the text
     blocked: bool = False
+    # other lists of songs the page links to, when it holds no songs itself
+    links: list[dict[str, str]] = field(default_factory=list)
     guide_id: str | None = None
     # what came of it, when there is more to tell than that it is done
     message: str = ""
@@ -308,6 +311,7 @@ class TestTrackNotesProvider(PluginProvider):
             "url": guide.url,
             "engine_name": guide.engine_name,
             "warnings": guide.warnings,
+            "links": guide.links,
             "playlist_uri": playlist.uri if playlist else "",
             # made by an older version, or before the setting changed
             "outdated": any(
@@ -397,12 +401,9 @@ class TestTrackNotesProvider(PluginProvider):
         self._check_idle()
         text, title = str(values.get("text") or ""), str(values.get("title") or "")[:200]
         address = str(values.get("url") or "").strip()
-        # the address of a pasted article is only kept as a link when it is on Headphonesty
         url = check_url(address) if address else None
         if not url and not text.strip():
             raise InvalidDataError("Give the address of an article, or paste its text.")
-        if text.strip() and not title.strip():
-            raise InvalidDataError("Give the playlist a name.")
         picked = str(values.get("engine") or "")
         engine = await self._get_engine(picked)
         if engine is None and picked:
@@ -643,14 +644,20 @@ class TestTrackNotesProvider(PluginProvider):
             article = await asyncio.to_thread(parse_text, request.text, request.title)
         else:
             assert request.url is not None
-            article = await fetch_article(self.mass.http_session, request.url)
+            async with open_session() as session:
+                article = await fetch_article(session, request.url)
+        links = [asdict(link) for link in article.links if link.url != request.url]
         job.title = article.title
         warnings: list[str] = []
         listed = await self._extract(job, article, request.engine, warnings)
         if not listed:
+            job.links = links
             raise InvalidDataError(
-                "No test tracks were found in this article. If the page looked different than "
-                "usual, paste the text of the article instead."
+                "This page names no songs, but it links to lists that may. Pick one below."
+                if links
+                else "The AI found no songs in this article. It may only name albums or "
+                "equipment. If you do see songs in it, "
+                + ("try another AI." if request.text.strip() else "paste its text instead.")
             )
         tracks = await self._find_all(job, listed)
         guide = Guide(
@@ -662,6 +669,7 @@ class TestTrackNotesProvider(PluginProvider):
             warnings=warnings,
             engine=request.engine,
             engine_name=request.engine_name,
+            links=links,
         )
         job.stage, job.done, job.total = "playlist", 0, 0
         if any(track.uri for track in tracks):

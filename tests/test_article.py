@@ -1,14 +1,19 @@
 """Tests of reading articles. The pages are made up; only their layout is that of the real ones."""
 
 from typing import Any, Self
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from aiohttp import ThreadedResolver
 from music_assistant_models.errors import InvalidDataError
 
 from test_track_notes.article import (
     ArticleBlockedError,
+    Link,
+    PublicResolver,
     check_url,
     fetch_article,
+    open_session,
     parse_html,
     parse_text,
     split_article,
@@ -36,7 +41,7 @@ PAGE = f"""<!doctype html><html><head><title>3 Songs | Headphonesty</title>
 
 def test_page_text() -> None:
     """The text of the article is kept, and everything around it is not."""
-    article = parse_html(PAGE)
+    article = parse_html(PAGE, "https://www.headphonesty.com/songs/")
     assert article.title == "3 Songs to Test Bass & Treble"
     texts = [block.text for block in article.blocks]
     headings = [block.text for block in article.blocks if block.heading]
@@ -76,40 +81,110 @@ def test_pasted_text() -> None:
     article = parse_text(text, " Bass ")
     assert article.title == "Bass"
     assert [block.heading for block in article.blocks] == [True, True, False]
+    menu = "Menu\nReviews\nThe best songs to test your speakers\nIntro text."
+    assert parse_text(menu, "").title == "The best songs to test your speakers"
+    assert parse_text("Listen to Glass.", "").title == "Pasted article"
     with pytest.raises(InvalidDataError):
         parse_text(" \n ", "Bass")
 
 
+def test_site_name_is_left_out_of_the_title() -> None:
+    """The name of the site goes, and a dash that is part of the title stays."""
+    page = '<meta property="og:site_name" content="{}"><title>{}</title><p>Text</p>'
+    url = "https://www.example.com/a"
+    for site, title, wanted in (
+        ("Sample Audio?", "Best songs - 2024 | Sample Audio?", "Best songs - 2024"),
+        ("", "Best songs \u2013 Example", "Best songs"),
+        ("Sample Audio", "Glass - Sample Band", "Glass - Sample Band"),
+        ("Sample Audio", "Sample Audio", "Sample Audio"),
+    ):
+        assert parse_html(page.format(site, title), url).title == wanted
+
+
+def test_links_to_other_lists() -> None:
+    """Links to other lists on the site are kept once each, and other links are not."""
+    page = """<article><p>Our lists:</p>
+    <a href="/features/bass?utm_source=x"><b>Best tracks</b> for testing bass</a>
+    <a href="https://www.example.com/features/bass">Read the best tracks for testing bass</a>
+    <a href="/features/songs">The page itself, best songs</a>
+    <a href="https://shop.example.org/songs">Buy these songs and albums here</a>
+    <a href="/reviews/speaker">A review of a pair of speakers</a>
+    <a href="/songs">Songs</a> <a href="javascript:play()">Play these songs in a player</a>
+    </article>"""
+    article = parse_html(page, "https://www.example.com/features/songs")
+    assert article.links == (
+        Link("Best tracks for testing bass", "https://www.example.com/features/bass"),
+    )
+
+
 def test_addresses() -> None:
-    """Only articles on Headphonesty are fetched."""
-    wanted = "https://www.headphonesty.com/2025/06/songs/"
-    assert check_url("www.headphonesty.com/2025/06/songs/?utm=x#top") == wanted
-    assert check_url("http://www.headphonesty.com/2025/06/songs/") == wanted
+    """Any page on the internet is read, over https and without what tracks the user."""
+    wanted = "https://www.example.com/2025/06/songs/"
+    assert check_url("www.example.com/2025/06/songs/?utm_source=x&fbclid=1#top") == wanted
+    assert check_url(" http://www.Example.com:80/2025/06/songs/ ") == wanted
+    assert check_url("https://example.com/?p=12&utm_medium=y") == "https://example.com/?p=12"
     for url in (
-        "https://www.headphonesty.com/",
-        "https://headphonesty.com.example.org/a",
-        "https://headphonesty.com@example.org/a",
-        "https://user@headphonesty.com/a",
-        "https://www.headphonesty.com:8095/a",
-        "https://www.headphonesty.com:x/a",
+        "https://www.example.com/",
+        "https://www.example.com/?utm_source=x",
+        "https://user@example.com/a",
+        "https://example.com:8095/a",
+        "https://example.com:x/a",
         "http://192.168.1.1/a",
+        "http://[::1]/a",
+        "http://localhost/a",
+        "http://server.local/a",
         "file:///etc/passwd",
+        "two words.com/a",
         "",
     ):
         with pytest.raises(InvalidDataError):
             check_url(url)
 
 
+async def test_names_that_lead_home_are_refused() -> None:
+    """A public name that points to the network at home is not connected to."""
+    resolver = PublicResolver()
+    results: Any = [
+        {"host": host}
+        for host in (
+            "10.0.0.5",
+            "127.0.0.1",
+            "169.254.169.254",
+            "fd00::1",
+            "fe80::1%eth0",
+            "::ffff:192.168.1.1",
+            "64:ff9b::a00:5",
+            "2002:c0a8:101::1",
+            "224.0.0.1",
+        )
+    ]
+    public: Any = [{"host": "93.184.215.14"}, {"host": "2606:4700::1111"}]
+    with patch.object(ThreadedResolver, "resolve", AsyncMock(return_value=results + public)):
+        assert await resolver.resolve("example.com") == public
+    with (
+        patch.object(ThreadedResolver, "resolve", AsyncMock(return_value=results)),
+        pytest.raises(OSError, match="not on the internet"),
+    ):
+        await resolver.resolve("example.com")
+    with patch.object(ThreadedResolver, "resolve", AsyncMock(return_value=results)):
+        async with open_session() as session:
+            with pytest.raises(ArticleBlockedError):
+                await fetch_article(session, "https://example.com/songs")
+
+
 class _Response:
     """An HTTP response, and the content it streams."""
 
-    charset = "utf-8"
+    charset: str | None = None
 
-    def __init__(self, status: int, body: str = "", location: str = "") -> None:
+    def __init__(
+        self, status: int, body: str | bytes = "", location: str = "", kind: str = "text/html"
+    ) -> None:
         self.status = status
+        self.content_type = kind
         self.headers = {"Location": location}
         self.content = self
-        self._body = body.encode()
+        self._body = body.encode() if isinstance(body, str) else body
 
     async def iter_chunked(self, _size: int) -> Any:
         """Stream the body."""
@@ -141,18 +216,30 @@ async def _fetch(*responses: _Response) -> tuple[Any, list[str]]:
     return article, session.urls
 
 
-async def test_fetch_follows_redirects_on_the_site_only() -> None:
-    """A redirect on the site is followed, one that leads elsewhere is refused."""
+async def test_fetch_follows_redirects() -> None:
+    """A redirect is followed on the internet, and never into the network at home."""
     article, urls = await _fetch(_Response(301, location="/new/"), _Response(200, PAGE))
     assert urls[-1] == "https://www.headphonesty.com/new/"
     assert article.url == "https://www.headphonesty.com/new/"
+    moved = "https://www.example.com/new/"
+    assert (await _fetch(_Response(301, location=moved), _Response(200, PAGE)))[0].url == moved
     with pytest.raises(InvalidDataError):
         await _fetch(_Response(302, location="http://192.168.1.1/admin"))
 
 
 async def test_refused_page_is_told_apart() -> None:
-    """A site that refuses the server gives an error of its own, so the page can offer to paste."""
-    with pytest.raises(ArticleBlockedError):
+    """A page the server can not read has an error of its own, so the page can offer to paste."""
+    with pytest.raises(ArticleBlockedError, match=r"headphonesty\.com did not give"):
         await _fetch(_Response(403, "Your request was blocked."))
-    with pytest.raises(InvalidDataError):
-        await _fetch(_Response(404))
+    with pytest.raises(ArticleBlockedError, match="in a browser"):
+        await _fetch(_Response(200, "<div id='app'></div><p>Turn on JavaScript.</p>"))
+    for response in (_Response(404), _Response(200, "%PDF", kind="application/pdf")):
+        with pytest.raises(InvalidDataError):
+            await _fetch(response)
+
+
+async def test_old_page_tells_its_charset_itself() -> None:
+    """The characters of a page are read the way the page says."""
+    page = f'<meta charset="windows-1252"><p>Se\u00f1or \u201cGlass\u201d {FILLER}</p>'
+    article, _ = await _fetch(_Response(200, page.encode("windows-1252")))
+    assert article.blocks[0].text.startswith("Se\u00f1or \u201cGlass\u201d")
