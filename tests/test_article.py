@@ -101,6 +101,28 @@ def test_site_name_is_left_out_of_the_title() -> None:
         assert parse_html(page.format(site, title), url).title == wanted
 
 
+def test_credit() -> None:
+    """The author and the site are found where pages tell them, and the site is no author."""
+    page = '<meta property="og:site_name" content="Sample Audio">{}<p>Text</p>'
+    data = '<script type="application/ld+json">{}</script>'
+    graph = '{"@graph": [{"@type": "WebPage"}, {"@type": ["NewsArticle"], "author": %s}]}'
+    for head, wanted in (
+        ('<meta name="author" content="Ann Writer">', "Ann Writer"),
+        (data.format(graph % '[{"name": "Ann"}, {"name": "Bo"}]'), "Ann, Bo"),
+        (
+            '<meta name="author" content="sample audio">'
+            + data.format('[{"@type": "BlogPosting", "author": "Bo"}]'),
+            "Bo",
+        ),
+        (data.format("{not json"), ""),
+        (data.format(graph % '{"name": 5}'), ""),
+        ('<meta name="author" content="https://example.com/ann">', ""),
+    ):
+        article = parse_html(page.format(head), "https://www.example.com/a")
+        assert (article.site, article.author) == ("Sample Audio", wanted)
+        assert [block.text for block in article.blocks] == ["Text"]
+
+
 def test_links_to_other_lists() -> None:
     """Links to other lists on the site are kept once each, and other links are not."""
     page = """<article><p>Our lists:</p>

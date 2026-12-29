@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import socket
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from ipaddress import IPv6Address, IPv6Network, ip_address
-from typing import TYPE_CHECKING, Final, override
+from typing import TYPE_CHECKING, Any, Final, override
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, ThreadedResolver
@@ -25,6 +26,7 @@ MAX_PAGE_BYTES: Final = 5 * 1024 * 1024
 MAX_ARTICLE_CHARS: Final = 200_000
 MAX_REDIRECTS: Final = 5
 MAX_LINKS: Final = 100
+MAX_CREDIT_CHARS: Final = 100
 FETCH_TIMEOUT: Final = ClientTimeout(total=30)
 
 # characters of one part: small enough that the reply for it fits the output limit of most engines
@@ -96,6 +98,9 @@ class Article:
     url: str | None = None
     # other lists of songs on the same site, as some pages hold little else
     links: tuple[Link, ...] = ()
+    # who to credit, "" when the page does not tell
+    site: str = ""
+    author: str = ""
 
 
 class PublicResolver(AbstractResolver):
@@ -187,7 +192,7 @@ async def fetch_article(session: ClientSession, url: str) -> Article:
     """
     target = check_url(url)
     for _ in range(MAX_REDIRECTS + 1):
-        site = _get_site(target)
+        site = get_site(target)
         try:
             async with session.get(
                 target, timeout=FETCH_TIMEOUT, allow_redirects=False
@@ -216,7 +221,7 @@ async def fetch_article(session: ClientSession, url: str) -> Article:
         if _length(article.blocks) < _MIN_PAGE_CHARS:
             raise ArticleBlockedError(f"{site} only shows this page in a browser.")
         return article
-    raise ArticleBlockedError(f"{_get_site(target)} redirected the page too often.")
+    raise ArticleBlockedError(f"{get_site(target)} redirected the page too often.")
 
 
 def _read_page(body: bytes, charset: str | None, url: str) -> Article:
@@ -251,6 +256,8 @@ def parse_html(html: str, url: str | None = None) -> Article:
         blocks=_limit(content.blocks),
         url=url,
         links=_find_lists(content.links, url) if url else (),
+        site=parser.site_name[:MAX_CREDIT_CHARS],
+        author=_find_author(parser),
     )
 
 
@@ -319,6 +326,10 @@ class _ArticleParser(HTMLParser):
         self.articles: list[_Content] = []
         self.meta_title = ""
         self.site_name = ""
+        self.meta_author = ""
+        # what the page tells search engines about itself, as JSON
+        self.data: list[str] = []
+        self._in_data = False
         self.page_title = ""
         self.first_h1 = ""
         self._open_articles: list[_Content] = []
@@ -340,14 +351,12 @@ class _ArticleParser(HTMLParser):
             return
         attributes = dict(attrs)
         if tag == "meta":
-            if attributes.get("property") == "og:title":
-                self.meta_title = _clean(attributes.get("content") or "")
-            elif attributes.get("property") == "og:site_name":
-                self.site_name = _clean(attributes.get("content") or "")
+            self._read_meta(attributes)
             return
         if tag in _SKIPPED_TAGS or attributes.get("id") in _COMMENT_IDS:
             self.flush()
             self._skipped, self._skip_depth = tag, 1
+            self._in_data = attributes.get("type") == "application/ld+json"
             return
         if tag == "title":
             self._in_title = True
@@ -363,12 +372,23 @@ class _ArticleParser(HTMLParser):
             self.articles.append(content)
             self._open_articles.append(content)
 
+    def _read_meta(self, attributes: dict[str, str | None]) -> None:
+        """Keep what a <meta> element tells about the page."""
+        content = _clean(attributes.get("content") or "")
+        if attributes.get("property") == "og:title":
+            self.meta_title = content
+        elif attributes.get("property") == "og:site_name":
+            self.site_name = content
+        elif (attributes.get("name") or "").lower() == "author":
+            self.meta_author = content
+
     @override
     def handle_endtag(self, tag: str) -> None:
         if self._skipped:
             self._skip_depth -= tag == self._skipped
             if self._skip_depth <= 0:
                 self._skipped = ""
+                self._in_data = False
             return
         if tag == "title":
             self._in_title = False
@@ -385,6 +405,8 @@ class _ArticleParser(HTMLParser):
 
     @override
     def handle_data(self, data: str) -> None:
+        if self._in_data:
+            self.data.append(data)
         if self._skipped:
             return
         if self._in_title:
@@ -417,15 +439,43 @@ def _find_lists(links: Iterable[tuple[str, str]], page: str) -> tuple[Link, ...]
             url = check_url(urljoin(page, address))
         except InvalidDataError, ValueError:
             continue
-        if url != page and _get_site(url) == _get_site(page):
+        if url != page and get_site(url) == get_site(page):
             found.setdefault(url, Link(text, url))
     return tuple(found.values())[:MAX_LINKS]
+
+
+def _find_author(parser: _ArticleParser) -> str:
+    """Return who wrote the article of a page, "" when it does not tell."""
+    names = [parser.meta_author]
+    for data in parser.data:
+        try:
+            names += _find_names(json.loads(data))
+        except ValueError, RecursionError:
+            continue
+    for name in names:
+        # some pages give an address, or name the site itself
+        if name and "://" not in name and _squash(name) != _squash(parser.site_name):
+            return name[:MAX_CREDIT_CHARS]
+    return ""
+
+
+def _find_names(data: Any) -> list[str]:
+    """Return the authors of the articles in the data of a page, together per article."""
+    if isinstance(data, list):
+        return [name for entry in data for name in _find_names(entry)]
+    if not isinstance(data, dict):
+        return []
+    if re.search(r"Article|BlogPosting|Review", str(data.get("@type"))) and "author" in data:
+        authors = data["author"] if isinstance(data["author"], list) else [data["author"]]
+        found = [author.get("name") if isinstance(author, dict) else author for author in authors]
+        return [", ".join(_clean(name) for name in found if isinstance(name, str))]
+    return _find_names(data.get("@graph"))
 
 
 def _strip_site(title: str, site_name: str, url: str | None) -> str:
     """Return the title of a page without the name of the site after it."""
     head, separator, tail = re.sub(r"\s+[|\u2013\u2014-]\s+", "\n", title).rpartition("\n")
-    names = {_squash(site_name), *map(_squash, _get_site(url or "").split("."))}
+    names = {_squash(site_name), *map(_squash, get_site(url or "").split("."))}
     if separator and (name := _squash(tail)) and name in names:
         return title[: len(title) - len(tail)].rstrip(" |\u2013\u2014-") if head else title
     return title
@@ -436,7 +486,7 @@ def _squash(text: str) -> str:
     return re.sub(r"[\W_]+", "", text.casefold())
 
 
-def _get_site(url: str) -> str:
+def get_site(url: str) -> str:
     """Return the name of the site of an address."""
     return (urlsplit(url).hostname or "").removeprefix("www.")
 

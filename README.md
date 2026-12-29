@@ -127,6 +127,9 @@ Some sites refuse to give a page to a server, or only show it in a browser. The 
 to get around that. It asks you to paste the text instead: open the article in your browser, select
 everything, copy it and paste it in the same box.
 
+The page with the songs names the author and the site when the article tells them, and links to the
+original. For pasted text, fill in the address of the article to give that credit.
+
 **Look for songs again** searches for all songs of an article once more, for example after you
 added a music source. It replaces the playlist and keeps the notes, yours included. Use it once for
 articles you made with version 0.1, as that also took lossy copies.

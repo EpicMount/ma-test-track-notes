@@ -72,6 +72,9 @@ class Guide:
     warnings: list[str] = field(default_factory=list)
     # other lists of songs the article links to, each with a title and a url
     links: list[dict[str, str]] = field(default_factory=list)
+    # who to credit for the article, "" when that is not known
+    site: str = ""
+    author: str = ""
     # the AI engine that wrote the notes, by id and by name; version 0.1.0 did not keep it
     engine: str = ""
     engine_name: str = ""

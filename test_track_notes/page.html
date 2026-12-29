@@ -262,6 +262,11 @@
         <label for="title">Playlist name (optional)</label>
         <input id="title" type="text" maxlength="200" autocomplete="off">
       </div>
+      <div id="origin-field" hidden>
+        <label for="origin">Address of the article (optional)</label>
+        <input id="origin" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…" aria-describedby="origin-help">
+        <p id="origin-help" class="muted">Credits the writer with a link beside the songs.</p>
+      </div>
       <div id="engine-field">
         <label for="engine">AI that writes the notes</label>
         <select id="engine"></select>
@@ -280,6 +285,7 @@
   <section id="guide" hidden>
     <div class="top"><button id="back" type="button" class="link">All articles</button></div>
     <h1 id="guide-title" tabindex="-1"></h1>
+    <p id="guide-credit" hidden></p>
     <p id="guide-info" class="muted"></p>
     <div id="stage" hidden>
       <img id="stage-cover" class="cover" alt="">
@@ -380,8 +386,6 @@
   let jobTimer = 0;
   let playerTimer = 0;
   let messageTimer = 0;
-  // the article whose text the user is asked to paste
-  let blockedUrl = "";
   let chainShown = "";
   // those of the user at the chosen service
   let playlists = [];
@@ -602,14 +606,13 @@
   async function finish(job) {
     if (job.stage === "done") {
       if (!guide || guide.guide_id === job.guide_id) await openGuide(job.guide_id, Boolean(guide));
-      for (const id of ["source", "title"]) $(id).value = "";
-      blockedUrl = "";
+      for (const id of ["source", "title", "origin"]) $(id).value = "";
       renderSource();
       show(job.message, false);
     } else if (job.stage === "failed") {
       show(job.blocked ? `${job.error} Open it in your browser, select everything, copy it and paste it here.` : job.error);
       if (job.blocked) {
-        blockedUrl = $("source").value.trim() || job.title;
+        $("origin").value = $("source").value.trim() || job.title;
         $("source").value = "";
         renderSource();
         $("source").focus();
@@ -623,7 +626,7 @@
   function renderSource() {
     const text = $("source").value.trim();
     const pasted = Boolean(text) && !isAddress(text);
-    $("title-field").hidden = !pasted;
+    $("title-field").hidden = $("origin-field").hidden = !pasted;
     $("source").classList.toggle("long", pasted);
   }
 
@@ -666,14 +669,20 @@
     $("guide-title").textContent = guide.title;
     ma?.setTitle?.(guide.title);
     const found = guide.tracks.filter((track) => track.playable).length;
-    $("guide-info").textContent = `${found} of ${guide.tracks.length} songs. Notes written from the article by ${guide.engine_name || "AI"}. `;
+    $("guide-credit").replaceChildren();
+    if (guide.site || guide.author) {
+      const by = [guide.author && `by ${guide.author}`, guide.site && `on ${guide.site}`].filter(Boolean).join(" ");
+      $("guide-credit").append(`From an article ${by}. `);
+    }
     if (guide.url) {
-      const link = element("a", "Read the article");
+      const link = element("a", "Read the original article");
       link.href = guide.url;
       link.target = "_blank";
       link.rel = "noopener noreferrer";
-      $("guide-info").append(link);
+      $("guide-credit").append(link);
     }
+    $("guide-credit").hidden = !$("guide-credit").childNodes.length;
+    $("guide-info").textContent = `${found} of ${guide.tracks.length} songs. Notes written from the article by ${guide.engine_name || "AI"}.`;
     $("guide-warnings").replaceChildren(...guide.warnings.map((text) => element("p", text, "warn notice")));
     renderLinks($("guide-links"), guide.links);
     $("outdated").hidden = !guide.outdated || !state.can_edit;
@@ -988,8 +997,7 @@
     const text = $("source").value.trim();
     const pasted = !isAddress(text);
     start("api/build", {
-      // the address of a page that had to be pasted is kept as a link
-      url: pasted ? blockedUrl : text,
+      url: pasted ? $("origin").value : text,
       engine: $("engine").value,
       title: pasted ? $("title").value : "",
       text: pasted ? text : "",

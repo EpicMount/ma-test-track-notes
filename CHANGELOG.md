@@ -7,6 +7,8 @@
 - Find songs in any kind of text, such as reviews, columns and forum threads, and not only in lists
   of test tracks. Songs named in a sentence or below "also listen to" count as well.
 - When a page links to other lists of songs on its site, pick one of them to make its playlist.
+- Credit the writer: the page with the songs names the author and the site, and links to the
+  original article. Give the address along with pasted text to have the link there too.
 - Only addresses on the internet are read, also after a redirect.
 
 ## 0.4.0 - 2026-12-28

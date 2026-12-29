@@ -362,12 +362,21 @@ async def test_page_of_links(plugin: Plugin) -> None:
     assert "Pick one" in job["error"]
 
     plugin.ai_query.side_effect = None
-    page = article.Article("Songs", article.parse_text(ARTICLE, "Songs").blocks, url, links)
+    page = article.Article(
+        "Songs", article.parse_text(ARTICLE, "Songs").blocks, url, links, "Sample Audio", "Ann"
+    )
     with patch(f"{module}.fetch_article", AsyncMock(return_value=page)):
         job = await plugin.build(url=url)
     assert job["stage"] == "done", job
     _, guide = await plugin.ask(f"api/guide?id={job['guide_id']}")
     assert (guide["url"], guide["links"]) == (url, wanted)
+    assert (guide["site"], guide["author"]) == ("Sample Audio", "Ann")
+
+    # the address alone tells the site of pasted text
+    pasted = "https://www.example.com/pasted"
+    job = await plugin.build(text=ARTICLE, url=pasted)
+    _, guide = await plugin.ask(f"api/guide?id={job['guide_id']}")
+    assert (guide["url"], guide["site"], guide["author"]) == (pasted, "example.com", "")
 
 
 async def test_bad_requests(plugin: Plugin) -> None:

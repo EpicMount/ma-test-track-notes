@@ -51,6 +51,7 @@ from .article import (
     ArticleBlockedError,
     check_url,
     fetch_article,
+    get_site,
     open_session,
     parse_text,
     split_article,
@@ -312,6 +313,8 @@ class TestTrackNotesProvider(PluginProvider):
             "engine_name": guide.engine_name,
             "warnings": guide.warnings,
             "links": guide.links,
+            "site": guide.site or get_site(guide.url or ""),
+            "author": guide.author,
             "playlist_uri": playlist.uri if playlist else "",
             # made by an older version, or before the setting changed
             "outdated": any(
@@ -670,6 +673,8 @@ class TestTrackNotesProvider(PluginProvider):
             engine=request.engine,
             engine_name=request.engine_name,
             links=links,
+            site=article.site,
+            author=article.author,
         )
         job.stage, job.done, job.total = "playlist", 0, 0
         if any(track.uri for track in tracks):
